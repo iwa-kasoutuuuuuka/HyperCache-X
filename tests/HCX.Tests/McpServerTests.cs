@@ -64,13 +64,13 @@ public sealed class McpServerTests : IDisposable
 			Assert.True(doc.RootElement.TryGetProperty("result", out _));
 		}
 
-		// 4. tools/list returns all 15 HCX tools
+		// 4. tools/list returns all 17 HCX tools
 		string? listRaw = server.ProcessMessage("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""");
 		Assert.NotNull(listRaw);
 		using (JsonDocument doc = JsonDocument.Parse(listRaw!))
 		{
 			JsonElement tools = doc.RootElement.GetProperty("result").GetProperty("tools");
-			Assert.Equal(15, tools.GetArrayLength());
+			Assert.Equal(17, tools.GetArrayLength());
 			string[] names = tools.EnumerateArray().Select(t => t.GetProperty("name").GetString()!).ToArray();
 			Assert.Contains("hcx_get_system_info", names);
 			Assert.Contains("hcx_run_benchmark", names);
@@ -83,6 +83,8 @@ public sealed class McpServerTests : IDisposable
 			Assert.Contains("hcx_live_app_start", names);
 			Assert.Contains("hcx_live_app_stop", names);
 			Assert.Contains("hcx_live_app_exit", names);
+			Assert.Contains("hcx_live_app_show", names);
+			Assert.Contains("hcx_launch_app", names);
 		}
 
 		// 5. Parse error (-32700) and unknown method (-32601)
@@ -125,6 +127,14 @@ public sealed class McpServerTests : IDisposable
 		string? badLiveTarget = server.ProcessMessage("""{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"hcx_live_app_start","arguments":{"target_path":"\\\\.\\PhysicalDrive0"}}}""");
 		Assert.NotNull(badLiveTarget);
 		using (JsonDocument doc = JsonDocument.Parse(badLiveTarget!))
+		{
+			Assert.True(doc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean());
+		}
+
+		// Security: reject arbitrary non-HCX executable in hcx_launch_app
+		string? badLaunchExe = server.ProcessMessage("""{"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"hcx_launch_app","arguments":{"app_path":"C:\\Windows\\System32\\cmd.exe"}}}""");
+		Assert.NotNull(badLaunchExe);
+		using (JsonDocument doc = JsonDocument.Parse(badLaunchExe!))
 		{
 			Assert.True(doc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean());
 		}

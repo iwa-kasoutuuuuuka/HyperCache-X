@@ -61,10 +61,12 @@
 
 外部 NuGet 依存ゼロの **MCP JSON-RPC 2.0 over stdio サーバー**（[`src/HCX.Mcp`](src/HCX.Mcp/HCX.Mcp.csproj) / `HCX.Mcp.exe`）を同梱しています。
 
-### 提供ツール一覧（15 ツール）
+### 提供ツール一覧（17 ツール）
 
 | ツール名 | 機能 |
 |---|---|
+| `hcx_launch_app` | `HCX.App.exe` を起動（トレイ常駐済みなら前面復帰）し、任意で加速エンジンも自動起動 |
+| `hcx_live_app_show` | トレイ常駐中／最小化中の `HCX.App` ウィンドウを Named Pipe IPC で即座に前面表示 |
 | `hcx_live_app_status` | 稼働中 `HCX.App` 本体のライブ統計・Top 10 ホットファイル・RAMDisk 状態を取得（Named Pipe IPC） |
 | `hcx_live_app_start` | 稼働中 `HCX.App` 本体の加速エンジンを起動・WinFsp マウント（現在 UI 設定または引数上書き） |
 | `hcx_live_app_stop` | 稼働中 `HCX.App` 本体の加速エンジンを安全停止・アンマウント |
@@ -111,8 +113,8 @@ claude mcp add hypercache-x -- "E:\HCX\src\HCX.Mcp\bin\Release\net10.0-windows\H
 - [`src/HCX.Core`](src/HCX.Core/HCX.Core.csproj): 3 階層シャード化キャッシュエンジン・フィルタ・IPC (`HybridCacheEngine`, `CacheFilterRules`, `HcxControlPipeServer`, `RamCacheTier`, `RamDiskFileCacheTier`, `SsdFileCacheTier`, `AiAccessScorer`, `MetadataManager`, `AppSettingsManager`)
 - [`src/HCX.VirtualFs`](src/HCX.VirtualFs/HCX.VirtualFs.csproj): WinFsp 仮想 FS・永続化対応内蔵 RAM ディスク (`HcxFileSystem`, `InMemoryVolumeStore`, `MemoryFileSystem`, `RamDiskHost`, `WinFspRuntime`)
 - [`src/HCX.App`](src/HCX.App/HCX.App.csproj): ダークモード WPF ダッシュボード（32×8 ヒートマップ、60 秒スパークライン、ホットファイル Top 10、事前ウォームアップ、永続 RAMDisk、バッテリー保護、ライブ MCP IPC）
-- [`src/HCX.Mcp`](src/HCX.Mcp/HCX.Mcp.csproj): 外部依存ゼロの MCP stdio サーバー（15 ツール）
-- [`tests/HCX.Tests`](tests/HCX.Tests/HCX.Tests.csproj): xUnit 自動テストスイート（**72 件** — セキュリティ回帰・Named Pipe IPC・Pre-Warm・永続 RAMDisk・シャード並列・ロックフリー最適化・MCP 15 ツール検証を含む）
+- [`src/HCX.Mcp`](src/HCX.Mcp/HCX.Mcp.csproj): 外部依存ゼロの MCP stdio サーバー（17 ツール）
+- [`tests/HCX.Tests`](tests/HCX.Tests/HCX.Tests.csproj): xUnit 自動テストスイート（**72 件** — セキュリティ回帰・Named Pipe IPC・Pre-Warm・永続 RAMDisk・シャード並列・ロックフリー最適化・MCP 17 ツール検証を含む）
 
 ### ビルド・テスト・配布コマンド
 

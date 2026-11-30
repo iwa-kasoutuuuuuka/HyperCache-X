@@ -260,6 +260,8 @@ public partial class MainWindow : Window
 	{
 		Show();
 		WindowState = WindowState.Normal;
+		Topmost = true;
+		Topmost = false;
 		Activate();
 	}
 
@@ -1648,6 +1650,12 @@ public partial class MainWindow : Window
 						System.Windows.Application.Current?.Shutdown(0);
 					}, DispatcherPriority.Background);
 					return new { exiting = true, activeSessionsAtRequest = _sessions.Count };
+				}
+
+				case "show_window":
+				{
+					ShowWindow();
+					return new { shown = true, windowState = WindowState.ToString(), isVisible = IsVisible };
 				}
 
 				default:

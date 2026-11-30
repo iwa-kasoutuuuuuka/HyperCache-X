@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -318,6 +319,23 @@ public sealed class HcxMcpServer : IDisposable
 				"hcx_live_app_exit",
 				"Safely flush dirty blocks, save settings, unmount virtual drives, and exit the live running HCX.App desktop instance.",
 				new JsonObject(),
+				Array.Empty<string>()),
+
+			BuildToolSchema(
+				"hcx_live_app_show",
+				"Restore and bring the running HCX.App window (including when minimized to the system tray) to the foreground via Named Pipe IPC.",
+				new JsonObject(),
+				Array.Empty<string>()),
+
+			BuildToolSchema(
+				"hcx_launch_app",
+				"Launch HCX.App.exe (or restore its window if already running in the system tray), wait for Named Pipe IPC readiness, and optionally auto-start the acceleration engine.",
+				new JsonObject
+				{
+					["minimized"] = Prop("boolean", "Start minimized to the system tray (--minimized, default false)."),
+					["auto_start_engine"] = Prop("boolean", "Automatically trigger start_engine once HCX.App is ready (default false)."),
+					["app_path"] = Prop("string", "Optional explicit path to HCX.App.exe (defaults to sibling/same-directory HCX.App.exe).")
+				},
 				Array.Empty<string>())
 		};
 
@@ -357,6 +375,8 @@ public sealed class HcxMcpServer : IDisposable
 				"hcx_live_app_start" => ToolLiveAppStart(args),
 				"hcx_live_app_stop" => ToolLiveAppStop(),
 				"hcx_live_app_exit" => ToolLiveAppExit(),
+				"hcx_live_app_show" => ToolLiveAppShow(),
+				"hcx_launch_app" => ToolLaunchApp(args),
 				_ => throw new KeyNotFoundException($"Unknown tool: {toolName}")
 			};
 
@@ -786,6 +806,136 @@ public sealed class HcxMcpServer : IDisposable
 			throw new InvalidOperationException(error ?? "Failed to reach live HCX.App.");
 		}
 		return new { connected = true, result = data };
+	}
+
+	private static object ToolLiveAppShow()
+	{
+		if (!HcxControlPipeClient.TrySend("show_window", null, out JsonNode? data, out string? error))
+		{
+			throw new InvalidOperationException(error ?? "Failed to reach live HCX.App.");
+		}
+		return new { connected = true, result = data };
+	}
+
+	private static object ToolLaunchApp(JsonElement args)
+	{
+		bool minimized = GetOptionalBool(args, "minimized", false);
+		bool autoStartEngine = GetOptionalBool(args, "auto_start_engine", false);
+		string? explicitAppPath = GetOptionalString(args, "app_path");
+
+		// If HCX.App is already running (e.g., in the system tray), restore its window via IPC.
+		if (HcxControlPipeClient.TrySend("ping", null, out _, out _))
+		{
+			JsonNode? showData = null;
+			if (!minimized)
+			{
+				HcxControlPipeClient.TrySend("show_window", null, out showData, out _);
+			}
+			JsonNode? startData = null;
+			string? startError = null;
+			if (autoStartEngine)
+			{
+				HcxControlPipeClient.TrySend("start_engine", null, out startData, out startError);
+			}
+			return new
+			{
+				alreadyRunning = true,
+				launched = false,
+				shown = !minimized,
+				showResult = showData,
+				autoStartEngine,
+				startResult = startData,
+				startError
+			};
+		}
+
+		string exePath = ResolveSafeAppExecutablePath(explicitAppPath);
+		ProcessStartInfo psi = new ProcessStartInfo
+		{
+			FileName = exePath,
+			Arguments = minimized ? "--minimized" : string.Empty,
+			WorkingDirectory = Path.GetDirectoryName(exePath) ?? AppContext.BaseDirectory,
+			UseShellExecute = true
+		};
+
+		using Process? proc = Process.Start(psi);
+		int? pid = proc?.Id;
+
+		bool pipeReady = false;
+		for (int i = 0; i < 20; i++)
+		{
+			Thread.Sleep(250);
+			if (HcxControlPipeClient.TrySend("ping", null, out _, out _))
+			{
+				pipeReady = true;
+				break;
+			}
+		}
+
+		JsonNode? autoStartResult = null;
+		string? autoStartErr = null;
+		if (pipeReady && autoStartEngine)
+		{
+			HcxControlPipeClient.TrySend("start_engine", null, out autoStartResult, out autoStartErr);
+		}
+
+		return new
+		{
+			alreadyRunning = false,
+			launched = true,
+			executablePath = exePath,
+			pid,
+			minimized,
+			pipeConnected = pipeReady,
+			autoStartEngine,
+			startResult = autoStartResult,
+			startError = autoStartErr
+		};
+	}
+
+	private static string ResolveSafeAppExecutablePath(string? explicitAppPath)
+	{
+		if (!string.IsNullOrWhiteSpace(explicitAppPath))
+		{
+			string trimmed = explicitAppPath.Trim();
+			if (trimmed.IndexOf('\0') >= 0 ||
+			    trimmed.StartsWith(@"\\?\", StringComparison.Ordinal) ||
+			    trimmed.StartsWith(@"\\.\", StringComparison.Ordinal))
+			{
+				throw new ArgumentException("app_path must not be a raw device path or contain NUL characters.");
+			}
+			string full = Path.GetFullPath(trimmed);
+			if (!string.Equals(Path.GetFileName(full), "HCX.App.exe", StringComparison.OrdinalIgnoreCase))
+			{
+				throw new ArgumentException("app_path must point specifically to HCX.App.exe.");
+			}
+			if (!File.Exists(full))
+			{
+				throw new FileNotFoundException($"HCX.App.exe not found at: {full}");
+			}
+			if ((File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0)
+			{
+				throw new UnauthorizedAccessException("app_path must not be a symbolic link or reparse point.");
+			}
+			return full;
+		}
+
+		string baseDir = AppContext.BaseDirectory;
+		string[] candidates =
+		{
+			Path.Combine(baseDir, "HCX.App.exe"),
+			Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "HCX.App", "bin", "Release", "net10.0-windows", "HCX.App.exe")),
+			Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "HCX.App", "bin", "Debug", "net10.0-windows", "HCX.App.exe"))
+		};
+
+		foreach (string candidate in candidates)
+		{
+			if (File.Exists(candidate) && (File.GetAttributes(candidate) & FileAttributes.ReparsePoint) == 0)
+			{
+				return candidate;
+			}
+		}
+		throw new FileNotFoundException("HCX.App.exe could not be located next to HCX.Mcp.exe or in sibling HCX.App build directories.");
 	}
 
 	private static object FormatSessionSnapshot(string sessionId, CacheStatsSnapshot snap)

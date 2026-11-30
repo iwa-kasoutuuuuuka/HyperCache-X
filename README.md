@@ -40,6 +40,11 @@
 
 > **参考（エンジン単体 `HCX.Core` Release 計測値）**: L1 RAM 64 KB ランダム読込 **10,030 MB/s（1T / 6.23 µs/op）**・**48,566 MB/s（8T 並列）**、Write-Back 64 KB ランダム書込 **17,488 MB/s（3.57 µs/op）**（同環境での直接 `FileOptions.WriteThrough` 書込 715.4 MB/s に対し約 **24 倍**）。実際の仮想ドライブ経由では WinFsp のカーネル／ユーザーモード切替オーバーヘッドが加算されます。
 
+#### 大型ファイル vs 小容量ファイルの使い分けガイド
+- **小〜中容量ファイルの再読み込み・上書き・ランダム I/O（ハイブリッド加速が最適）**: 2 回目以降の読込（または Pre-Warm 済み）や Write-Back 書込で **10〜100 倍以上** の最大効果を発揮します。
+- **小容量ファイルの大量「新規作成・コピー」（内蔵 RAMディスクが最適）**: ハイブリッド加速ではファイルの新規作成（NTFS メタデータ作成）自体は安全のため HDD 側へ同期実行されます。数万個の極小ファイルを新規生成・コピー・削除する一時作業には、**「内蔵 RAMディスク」タブ**（終了時自動保存・起動時自動復元対応）を使うとメタデータ処理まで完全にメモリ上で完結します。
+- **大型ファイル（動画・ISO 等）の 1 回限りのコピー**: キャッシュ汚染を防ぐため自動でシーケンシャルバイパスされ、素の HDD とほぼ等速で通過します。
+
 ### これまでの v2.3.x / v2.2.x / v2.1.x 基盤機能
 
 - **全階層キャッシュのシャード並列化**: `RamCacheTier`（最大 16 シャード）、`RamDiskFileCacheTier`（最大 16 シャード + `MemoryMappedFile` ゼロシステムコール）、`SsdFileCacheTier`（最大 8 シャード並列 NVMe I/O）＋空シャード退避フォールバック。
@@ -93,7 +98,7 @@ claude mcp add hypercache-x -- "E:\HCX\src\HCX.Mcp\bin\Release\net10.0-windows\H
 
 ### Antigravity での接続方法
 
-`%USERPROFILE%\.gemini\antigravity\mcp_config.json` の `mcpServers` に追加してください：
+`%USERPROFILE%\.gemini\config\mcp_config.json` の `mcpServers` に追加してください：
 
 ```json
 {

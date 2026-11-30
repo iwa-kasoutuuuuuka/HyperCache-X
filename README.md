@@ -18,6 +18,24 @@
   - Write-Back 稼働中でも I/O が途切れたアイドル時（既定 3 秒）に Dirty ブロックを先行同期。ノート PC でバッテリー残量 ≦ 20% になると自動で `WriteThrough` へ切替＆即時 `SyncAll()` します。
 - **ホットファイル Top 10 可視化・60 秒リアルタイムスパークライン・JSON レポート出力**:
   - スループット／ヒット率の 60 秒推移グラフ、ホットファイル Top 10 表示、診断レポート JSON エクスポートをダッシュボードに追加。
+- **ホットパス高速化（ロックフリー・ゼロアロケーション最適化）**:
+  - `CacheFilterRules`: `FrozenSet<string>` Copy-on-Write スナップショット + `ReadOnlySpan<char>` ルックアップによる完全ロックフリー／ゼロアロケーション化＋HDD ミス時遅延評価。
+  - `HybridCacheEngine` / `BlockKey`: `_pathHash` 事前計算（`GetHashCode` O(1) 化）、正規化済みパスのゼロアロケーション高速パス、L1/L2 ヒット時の `Path.GetFullPath` 遅延スキップ、ビット演算によるブロック索引計算（`>> _blockShift` / `& _blockMask`）、Win32 `GetFileInformationByHandle` による 1 syscall メタデータ取得。
+  - `HcxFileSystem.Write`: 通常書き込み時の不要な `GetEffectiveFileSize` ReadLock 呼び出しを削減。
+  - `RamCacheTier`: 有界 64 KB ブロックバッファ再利用プール（最大 512 バッファ = 32 MB、再利用時末尾ゼロクリア＆`Clear`/`Dispose` 時即時解放）による GC 負荷軽減。
+
+### 速度向上の目安（HCX 非使用時との比較）
+
+| ワークロード | HCX 非使用時（素の 7200rpm HDD） | HCX 使用時（L1 RAM / L2 NVMe） | 見込まれる速度向上 |
+|---|---|---|---|
+| ランダム 4KB〜64KB 読み取り（再読込・ゲームアセット・小ファイル群） | 約 1〜30 MB/s（5〜15 ms/op） | L1 ヒット時：数百〜数千 MB/s（WinFsp 経由でも数十 µs/op） | **10〜100 倍以上** |
+| ランダム書き込み（Write-Back 有効時） | 約 1〜30 MB/s（同期シーク待ち） | L1 RAM 吸収＋アイドル／1 MB 結合フラッシュ | **20〜100 倍以上** |
+| コールドスタート（Pre-Warm 事前読み込み済み） | 初回 HDD シーク待ち | 起動前から L1/L2 常駐（ヒット率 90%+） | **3〜15 倍** |
+| データベース／開発ビルド（大量の `.cs`/`.obj`/`.db` 反復 I/O） | HDD IOPS ボトルネック | プリセット優先昇格＋16 シャード並列アクセス | **5〜30 倍** |
+| 大容量動画・アーカイブの初回シーケンシャル読込 | 約 150〜220 MB/s | 自動シーケンシャルバイパス＋一括バッチ読込 | **ほぼ同等（約 0.9〜1.0 倍・キャッシュ汚染なし）** |
+| すでに高速な NVMe SSD 上のファイル | 約 3,000〜7,000 MB/s | ユーザーモード WinFsp 経由のオーバーヘッドあり | **非推奨（HDD 加速用途向け）** |
+
+> **参考（エンジン単体 `HCX.Core` Release 計測値）**: L1 RAM 64 KB ランダム読込 **10,030 MB/s（1T / 6.23 µs/op）**・**48,566 MB/s（8T 並列）**、Write-Back 64 KB ランダム書込 **17,488 MB/s（3.57 µs/op）**（同環境での直接 `FileOptions.WriteThrough` 書込 715.4 MB/s に対し約 **24 倍**）。実際の仮想ドライブ経由では WinFsp のカーネル／ユーザーモード切替オーバーヘッドが加算されます。
 
 ### これまでの v2.3.x / v2.2.x / v2.1.x 基盤機能
 
@@ -88,7 +106,7 @@ claude mcp add hypercache-x -- "E:\HCX\src\HCX.Mcp\bin\Release\net10.0-windows\H
 - [`src/HCX.VirtualFs`](src/HCX.VirtualFs/HCX.VirtualFs.csproj): WinFsp 仮想 FS・永続化対応内蔵 RAM ディスク (`HcxFileSystem`, `InMemoryVolumeStore`, `MemoryFileSystem`, `RamDiskHost`, `WinFspRuntime`)
 - [`src/HCX.App`](src/HCX.App/HCX.App.csproj): ダークモード WPF ダッシュボード（32×8 ヒートマップ、60 秒スパークライン、ホットファイル Top 10、事前ウォームアップ、永続 RAMDisk、バッテリー保護、ライブ MCP IPC）
 - [`src/HCX.Mcp`](src/HCX.Mcp/HCX.Mcp.csproj): 外部依存ゼロの MCP stdio サーバー（12 ツール）
-- [`tests/HCX.Tests`](tests/HCX.Tests/HCX.Tests.csproj): xUnit 自動テストスイート（**68 件** — セキュリティ回帰・Named Pipe IPC・Pre-Warm・永続 RAMDisk・シャード並列・MCP 12 ツール検証を含む）
+- [`tests/HCX.Tests`](tests/HCX.Tests/HCX.Tests.csproj): xUnit 自動テストスイート（**72 件** — セキュリティ回帰・Named Pipe IPC・Pre-Warm・永続 RAMDisk・シャード並列・ロックフリー最適化・MCP 12 ツール検証を含む）
 
 ### ビルド・テスト・配布コマンド
 

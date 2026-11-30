@@ -37,6 +37,8 @@ public enum L1BackendMode
 /// </summary>
 public readonly struct BlockKey : IEquatable<BlockKey>
 {
+	private readonly int _pathHash;
+
 	public string RelativePath { get; }
 
 	public long BlockIndex { get; }
@@ -45,6 +47,19 @@ public readonly struct BlockKey : IEquatable<BlockKey>
 	{
 		RelativePath = NormalizeRelativePath(relativePath);
 		BlockIndex = blockIndex;
+		_pathHash = StringComparer.OrdinalIgnoreCase.GetHashCode(RelativePath);
+	}
+
+	private BlockKey(string normalizedRelativePath, long blockIndex, int precomputedPathHash)
+	{
+		RelativePath = normalizedRelativePath;
+		BlockIndex = blockIndex;
+		_pathHash = precomputedPathHash;
+	}
+
+	internal static BlockKey FromNormalized(string normalizedRelativePath, long blockIndex, int precomputedPathHash)
+	{
+		return new BlockKey(normalizedRelativePath, blockIndex, precomputedPathHash);
 	}
 
 	public static string NormalizeRelativePath(string relativePath)
@@ -53,13 +68,18 @@ public readonly struct BlockKey : IEquatable<BlockKey>
 		{
 			return string.Empty;
 		}
-		string normalized = relativePath.Replace('/', '\\').TrimStart('\\');
-		return normalized;
+		// Zero-allocation fast path when already normalized (no forward slash and no leading backslash).
+		if (relativePath[0] != '\\' && relativePath.IndexOf('/') < 0)
+		{
+			return relativePath;
+		}
+		return relativePath.Replace('/', '\\').TrimStart('\\');
 	}
 
 	public bool Equals(BlockKey other)
 	{
 		return BlockIndex == other.BlockIndex
+			&& _pathHash == other._pathHash
 			&& string.Equals(RelativePath, other.RelativePath, StringComparison.OrdinalIgnoreCase);
 	}
 
@@ -70,7 +90,7 @@ public readonly struct BlockKey : IEquatable<BlockKey>
 
 	public override int GetHashCode()
 	{
-		return HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(RelativePath), BlockIndex);
+		return HashCode.Combine(_pathHash, BlockIndex);
 	}
 
 	public override string ToString()

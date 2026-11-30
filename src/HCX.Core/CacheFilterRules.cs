@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -23,14 +24,26 @@ public enum CacheFilterAction
 }
 
 /// <summary>
-/// Fast extension and path-prefix filter rules with workload presets and pinned hot paths.
+/// Lock-free, zero-allocation extension and path-prefix filter rules using FrozenSet snapshots
+/// with workload presets and pinned hot paths.
 /// </summary>
 public sealed class CacheFilterRules
 {
+	private sealed class RuleSnapshot
+	{
+		public required FrozenSet<string> Bypass { get; init; }
+		public required FrozenSet<string> Priority { get; init; }
+	}
+
 	private readonly HashSet<string> _bypassExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 	private readonly HashSet<string> _priorityExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 	private readonly ConcurrentDictionary<string, byte> _pinnedPrefixes = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
 	private readonly object _sync = new object();
+	private volatile RuleSnapshot _snapshot = new RuleSnapshot
+	{
+		Bypass = FrozenSet<string>.Empty,
+		Priority = FrozenSet<string>.Empty
+	};
 
 	public WorkloadPreset Preset { get; private set; } = WorkloadPreset.Balanced;
 
@@ -70,6 +83,8 @@ public sealed class CacheFilterRules
 					AddRange(_priorityExtensions, ".dll", ".exe", ".db", ".sqlite", ".idx", ".pak");
 					break;
 			}
+
+			PublishSnapshotLocked();
 		}
 	}
 
@@ -78,7 +93,12 @@ public sealed class CacheFilterRules
 		string norm = NormalizeExtension(ext);
 		if (norm.Length > 0)
 		{
-			lock (_sync) { _bypassExtensions.Add(norm); _priorityExtensions.Remove(norm); }
+			lock (_sync)
+			{
+				_bypassExtensions.Add(norm);
+				_priorityExtensions.Remove(norm);
+				PublishSnapshotLocked();
+			}
 		}
 	}
 
@@ -87,7 +107,12 @@ public sealed class CacheFilterRules
 		string norm = NormalizeExtension(ext);
 		if (norm.Length > 0)
 		{
-			lock (_sync) { _priorityExtensions.Add(norm); _bypassExtensions.Remove(norm); }
+			lock (_sync)
+			{
+				_priorityExtensions.Add(norm);
+				_bypassExtensions.Remove(norm);
+				PublishSnapshotLocked();
+			}
 		}
 	}
 
@@ -132,24 +157,31 @@ public sealed class CacheFilterRules
 			}
 		}
 
-		string ext = Path.GetExtension(normalizedRelPath);
-		if (string.IsNullOrEmpty(ext))
+		ReadOnlySpan<char> ext = Path.GetExtension(normalizedRelPath.AsSpan());
+		if (ext.IsEmpty)
 		{
 			return CacheFilterAction.Normal;
 		}
 
-		lock (_sync)
+		RuleSnapshot snap = _snapshot;
+		if (snap.Priority.GetAlternateLookup<ReadOnlySpan<char>>().Contains(ext))
 		{
-			if (_priorityExtensions.Contains(ext))
-			{
-				return CacheFilterAction.PriorityL1;
-			}
-			if (_bypassExtensions.Contains(ext))
-			{
-				return CacheFilterAction.Bypass;
-			}
+			return CacheFilterAction.PriorityL1;
+		}
+		if (snap.Bypass.GetAlternateLookup<ReadOnlySpan<char>>().Contains(ext))
+		{
+			return CacheFilterAction.Bypass;
 		}
 		return CacheFilterAction.Normal;
+	}
+
+	private void PublishSnapshotLocked()
+	{
+		_snapshot = new RuleSnapshot
+		{
+			Bypass = _bypassExtensions.ToFrozenSet(StringComparer.OrdinalIgnoreCase),
+			Priority = _priorityExtensions.ToFrozenSet(StringComparer.OrdinalIgnoreCase)
+		};
 	}
 
 	private static void AddRange(HashSet<string> set, params string[] items)

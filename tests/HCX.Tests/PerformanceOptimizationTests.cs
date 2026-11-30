@@ -518,4 +518,141 @@ public sealed class PerformanceOptimizationTests : IDisposable
 			}
 		});
 	}
+
+	[Fact]
+	public void BlockKey_ZeroAllocNormalizeAndCaseInsensitiveHash_WorkAccurately()
+	{
+		string alreadyNormalized = @"sub\dir\asset.pak";
+		string normalized = BlockKey.NormalizeRelativePath(alreadyNormalized);
+		Assert.Same(alreadyNormalized, normalized);
+
+		string raw = @"/sub/dir/asset.pak";
+		Assert.Equal(alreadyNormalized, BlockKey.NormalizeRelativePath(raw));
+
+		BlockKey k1 = new BlockKey(@"sub\dir\asset.pak", 42);
+		BlockKey k2 = new BlockKey(@"SUB\DIR\ASSET.PAK", 42);
+		BlockKey k3 = new BlockKey(@"sub\dir\asset.pak", 43);
+		Assert.Equal(k1, k2);
+		Assert.Equal(k1.GetHashCode(), k2.GetHashCode());
+		Assert.NotEqual(k1, k3);
+	}
+
+	[Fact]
+	public async Task CacheFilterRules_LockFreeConcurrentEvaluateAndPresetSwitch_IsThreadSafe()
+	{
+		CacheFilterRules rules = new CacheFilterRules(WorkloadPreset.Balanced);
+		string[] paths =
+		{
+			@"games\level01.pak",
+			@"video\clip.mp4",
+			@"db\main.sqlite",
+			@"src\engine.cs",
+			@"pinned\hot.dat",
+			@"misc\readme.txt"
+		};
+
+		WorkloadPreset[] presets = Enum.GetValues<WorkloadPreset>();
+		Task writer = Task.Run(() =>
+		{
+			for (int i = 0; i < 200; i++)
+			{
+				rules.ApplyPreset(presets[i % presets.Length]);
+				if (i % 2 == 0)
+				{
+					rules.PinPath(@"pinned\hot.dat");
+				}
+				else
+				{
+					rules.UnpinPath(@"pinned\hot.dat");
+				}
+			}
+		});
+
+		Parallel.For(0, 16, tid =>
+		{
+			for (int i = 0; i < 2000; i++)
+			{
+				CacheFilterAction action = rules.Evaluate(paths[(tid + i) % paths.Length]);
+				Assert.True(Enum.IsDefined(typeof(CacheFilterAction), action));
+			}
+		});
+
+		await writer;
+
+		rules.ApplyPreset(WorkloadPreset.Gaming);
+		Assert.Equal(CacheFilterAction.PriorityL1, rules.Evaluate(@"games\level01.pak"));
+		Assert.Equal(CacheFilterAction.Bypass, rules.Evaluate(@"video\clip.mp4"));
+		Assert.Equal(CacheFilterAction.Normal, rules.Evaluate(@"misc\readme.txt"));
+	}
+
+	[Fact]
+	public void RamCacheTier_BufferPoolReuse_PreservesDataAndClearsTail()
+	{
+		const int blockSize = 4096;
+		using RamCacheTier ram = new RamCacheTier(16 * blockSize, blockSize);
+		byte[] dirtyPattern = Enumerable.Repeat((byte)0xAB, blockSize).ToArray();
+		byte[] smallPayload = Enumerable.Range(0, 123).Select(i => (byte)(i + 1)).ToArray();
+		byte[] readBuf = new byte[blockSize];
+
+		for (int cycle = 0; cycle < 32; cycle++)
+		{
+			BlockKey k = new BlockKey($"pool_{cycle % 4}.bin", cycle);
+			ram.Put(k, dirtyPattern, blockSize, isDirty: false, blockSize, 10L, 5.0);
+			ram.Remove(k); // Returns buffer to pool
+
+			BlockKey k2 = new BlockKey($"pool_small_{cycle % 4}.bin", cycle);
+			ram.Put(k2, smallPayload, smallPayload.Length, isDirty: false, smallPayload.Length, 20L, 5.0);
+			Array.Fill(readBuf, (byte)0xCC);
+			Assert.True(ram.TryReadSlice(k2, 0, readBuf, smallPayload.Length, 20L, out int copied, out _, out _));
+			Assert.Equal(smallPayload.Length, copied);
+			Assert.True(readBuf.AsSpan(0, smallPayload.Length).SequenceEqual(smallPayload));
+			ram.Remove(k2);
+		}
+	}
+
+	[Fact]
+	public void HybridCacheEngine_OpenBackingHandle_ReadsWritesAndDetectsMetadataAccurately()
+	{
+		const int blockSize = 65536;
+		string rel = "open_handle.bin";
+		string full = Path.Combine(_targetDir, rel);
+		byte[] initial = new byte[blockSize + 500];
+		new Random(31415).NextBytes(initial);
+		File.WriteAllBytes(full, initial);
+
+		using HybridCacheEngine engine = new HybridCacheEngine(new CacheOptions
+		{
+			TargetRootPath = _targetDir,
+			SsdCacheDirectory = _ssdDir,
+			RamCacheSizeBytes = 8 * blockSize,
+			SsdCacheSizeBytes = 8 * blockSize,
+			WritePolicy = WritePolicy.WriteThrough,
+			RamPromoteScore = 1.0,
+			BackingStatCacheTtl = TimeSpan.FromSeconds(5)
+		});
+		engine.Start();
+
+		using FileStream fs = new FileStream(full, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+		byte[] buf = new byte[initial.Length];
+		int read = engine.ReadBlockRange(rel, 0, buf, fs);
+		Assert.Equal(initial.Length, read);
+		Assert.True(buf.AsSpan().SequenceEqual(initial));
+
+		// Second read should hit L1 + stat cache without path resolution overhead.
+		Array.Clear(buf);
+		read = engine.ReadBlockRange(rel, 0, buf, fs);
+		Assert.Equal(initial.Length, read);
+		Assert.True(buf.AsSpan().SequenceEqual(initial));
+
+		// Write-through via open handle refreshes stat via GetFileInformationByHandle.
+		byte[] patch = Enumerable.Repeat((byte)0x5A, 1024).ToArray();
+		int written = engine.WriteBlockRange(rel, initial.Length, patch, fs);
+		Assert.Equal(patch.Length, written);
+		Assert.Equal(initial.Length + patch.Length, engine.GetEffectiveFileSize(rel, fs));
+
+		byte[] tail = new byte[patch.Length];
+		int tailRead = engine.ReadBlockRange(rel, initial.Length, tail, fs);
+		Assert.Equal(patch.Length, tailRead);
+		Assert.True(tail.AsSpan().SequenceEqual(patch));
+	}
 }

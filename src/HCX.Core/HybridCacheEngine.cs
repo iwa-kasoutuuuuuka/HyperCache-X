@@ -5,6 +5,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -52,8 +54,12 @@ public sealed class HybridCacheEngine : IDisposable
 
 	private readonly CacheOptions _options;
 	private readonly string _targetRootFull;
+	private readonly string _targetRootWithSep;
+	private readonly string _targetRootTrimmed;
 	private readonly string _instanceId;
 	private readonly int _blockSize;
+	private readonly int _blockShift;
+	private readonly int _blockMask;
 	private readonly AiAccessScorer _scorer;
 	private readonly CacheFilterRules _filterRules;
 	private readonly IL1CacheTier _ram;
@@ -106,8 +112,12 @@ public sealed class HybridCacheEngine : IDisposable
 		}
 
 		_targetRootFull = Path.GetFullPath(_options.TargetRootPath);
+		_targetRootWithSep = _targetRootFull.EndsWith('\\') ? _targetRootFull : _targetRootFull + "\\";
+		_targetRootTrimmed = _targetRootFull.TrimEnd('\\');
 		_instanceId = _options.ResolveInstanceId();
 		_blockSize = _options.BlockSizeBytes;
+		_blockShift = BitOperations.Log2((uint)_blockSize);
+		_blockMask = _blockSize - 1;
 		_filterRules = new CacheFilterRules(_options.WorkloadPreset);
 		_effectiveWritePolicy = _options.WritePolicy;
 		_lastIoTimestamp = Stopwatch.GetTimestamp();
@@ -206,10 +216,11 @@ public sealed class HybridCacheEngine : IDisposable
 		}
 
 		string rel = BlockKey.NormalizeRelativePath(relativePath);
-		string fullPath = ResolveBackingPath(rel);
-		ReaderWriterLockSlim fileLock = GetFileLock(rel);
+		int pathHash = StringComparer.OrdinalIgnoreCase.GetHashCode(rel);
+		string? fullPath = null;
+		ReaderWriterLockSlim fileLock = GetFileLockByHash(pathHash);
 		List<(BlockKey Key, InFlightEvictionEntry Entry)>? deferredFlushes = null;
-		CacheFilterAction filterAction = _filterRules.Evaluate(rel);
+		CacheFilterAction? filterAction = null;
 		Volatile.Write(ref _lastIoTimestamp, Stopwatch.GetTimestamp());
 		long localHits = 0;
 		long localMisses = 0;
@@ -218,7 +229,7 @@ public sealed class HybridCacheEngine : IDisposable
 		byte[]? rentedBlockBuf = null;
 		try
 		{
-			(bool exists, long backingSize, long backingTicks) = GetBackingInfoFast(rel, fullPath, openBackingStream);
+			(bool exists, long backingSize, long backingTicks) = GetBackingInfoFastLazy(rel, ref fullPath, openBackingStream);
 			long effectiveSize = Math.Max(backingSize, Math.Max(_ram.GetTrackedMaxFileSize(rel), Math.Max(_ssd.GetTrackedMaxFileSize(rel), GetInFlightMaxFileSize(rel))));
 			if ((!exists && effectiveSize == 0) || offset >= effectiveSize)
 			{
@@ -232,10 +243,10 @@ public sealed class HybridCacheEngine : IDisposable
 			while (bytesReadTotal < toRead)
 			{
 				long pos = offset + bytesReadTotal;
-				long blockIndex = pos / _blockSize;
-				int blockOffset = (int)(pos % _blockSize);
+				long blockIndex = pos >> _blockShift;
+				int blockOffset = (int)(pos & _blockMask);
 				int chunk = Math.Min(toRead - bytesReadTotal, _blockSize - blockOffset);
-				BlockKey key = new BlockKey(rel, blockIndex);
+				BlockKey key = BlockKey.FromNormalized(rel, blockIndex, pathHash);
 				Span<byte> destSlice = destination.Slice(bytesReadTotal, chunk);
 
 				if (_ram.TryReadSlice(key, blockOffset, destSlice, backingSize, backingTicks, out int ramCopied, out bool ramDirty, out bool ramStale))
@@ -345,7 +356,9 @@ public sealed class HybridCacheEngine : IDisposable
 				}
 
 				// Tier 3: Backing HDD read
-				bool bypassCache = decision.IsSequentialBypass || filterAction == CacheFilterAction.Bypass;
+				fullPath ??= ResolveBackingPath(rel);
+				CacheFilterAction resolvedFilter = filterAction ?? (filterAction = _filterRules.Evaluate(rel)).Value;
+				bool bypassCache = decision.IsSequentialBypass || resolvedFilter == CacheFilterAction.Bypass;
 				int remaining = toRead - bytesReadTotal;
 				if (bypassCache &&
 				    remaining > chunk &&
@@ -361,7 +374,7 @@ public sealed class HybridCacheEngine : IDisposable
 					{
 						bulkDest.Slice(bulkRead).Clear();
 					}
-					int blocksCovered = Math.Max(1, (remaining + _blockSize - 1) / _blockSize);
+					int blocksCovered = Math.Max(1, (remaining + _blockMask) >> _blockShift);
 					Interlocked.Add(ref _hddMisses, blocksCovered);
 					localMisses += blocksCovered;
 					bytesReadTotal += remaining;
@@ -370,9 +383,10 @@ public sealed class HybridCacheEngine : IDisposable
 
 				Array.Clear(rentedBlockBuf, 0, _blockSize);
 				int validLen = 0;
-				if (exists && blockIndex * _blockSize < backingSize)
+				long blockStartPos = blockIndex << _blockShift;
+				if (exists && blockStartPos < backingSize)
 				{
-					validLen = ReadBackingBlockLocked(fullPath, openBackingStream, blockIndex * _blockSize, rentedBlockBuf.AsSpan(0, _blockSize));
+					validLen = ReadBackingBlockLocked(fullPath, openBackingStream, blockStartPos, rentedBlockBuf.AsSpan(0, _blockSize));
 				}
 				rentedBlockBuf.AsSpan(blockOffset, chunk).CopyTo(destSlice);
 				Interlocked.Increment(ref _hddMisses);
@@ -380,8 +394,8 @@ public sealed class HybridCacheEngine : IDisposable
 
 				if (!bypassCache && validLen > 0)
 				{
-					bool forceL1 = filterAction == CacheFilterAction.PriorityL1 || filterAction == CacheFilterAction.Pinned;
-					double score = filterAction == CacheFilterAction.Pinned ? 100.0 : decision.Score;
+					bool forceL1 = resolvedFilter == CacheFilterAction.PriorityL1 || resolvedFilter == CacheFilterAction.Pinned;
+					double score = resolvedFilter == CacheFilterAction.Pinned ? 100.0 : decision.Score;
 					if (_ram.IsEnabled && (forceL1 || decision.ShouldPromoteToRam))
 					{
 						PutInRamWithDemotion(key, rentedBlockBuf, validLen, isDirty: false, backingSize, backingTicks, score, ref deferredFlushes);
@@ -427,8 +441,9 @@ public sealed class HybridCacheEngine : IDisposable
 		}
 
 		string rel = BlockKey.NormalizeRelativePath(relativePath);
+		int pathHash = StringComparer.OrdinalIgnoreCase.GetHashCode(rel);
 		string fullPath = ResolveBackingPath(rel);
-		ReaderWriterLockSlim fileLock = GetFileLock(rel);
+		ReaderWriterLockSlim fileLock = GetFileLockByHash(pathHash);
 		List<(BlockKey Key, InFlightEvictionEntry Entry)>? deferredFlushes = null;
 
 		fileLock.EnterWriteLock();
@@ -456,10 +471,10 @@ public sealed class HybridCacheEngine : IDisposable
 				while (written < source.Length)
 				{
 					long pos = offset + written;
-					long blockIndex = pos / _blockSize;
-					int blockOffset = (int)(pos % _blockSize);
+					long blockIndex = pos >> _blockShift;
+					int blockOffset = (int)(pos & _blockMask);
 					int chunk = Math.Min(source.Length - written, _blockSize - blockOffset);
-					BlockKey key = new BlockKey(rel, blockIndex);
+					BlockKey key = BlockKey.FromNormalized(rel, blockIndex, pathHash);
 					ScoreDecision decision = _scorer.RecordAccess(key, isWrite: true, nowUtc);
 					ReadOnlySpan<byte> patch = source.Slice(written, chunk);
 
@@ -514,10 +529,10 @@ public sealed class HybridCacheEngine : IDisposable
 			while (totalWritten < source.Length)
 			{
 				long pos = offset + totalWritten;
-				long blockIndex = pos / _blockSize;
-				int blockOffset = (int)(pos % _blockSize);
+				long blockIndex = pos >> _blockShift;
+				int blockOffset = (int)(pos & _blockMask);
 				int chunk = Math.Min(source.Length - totalWritten, _blockSize - blockOffset);
-				BlockKey key = new BlockKey(rel, blockIndex);
+				BlockKey key = BlockKey.FromNormalized(rel, blockIndex, pathHash);
 				ScoreDecision decision = _scorer.RecordAccess(key, isWrite: true, nowUtc);
 				ReadOnlySpan<byte> patch = source.Slice(totalWritten, chunk);
 
@@ -639,12 +654,13 @@ public sealed class HybridCacheEngine : IDisposable
 	public long GetEffectiveFileSize(string relativePath, FileStream? openBackingStream = null)
 	{
 		string rel = BlockKey.NormalizeRelativePath(relativePath);
-		string fullPath = ResolveBackingPath(rel);
-		ReaderWriterLockSlim fileLock = GetFileLock(rel);
+		int pathHash = StringComparer.OrdinalIgnoreCase.GetHashCode(rel);
+		string? fullPath = null;
+		ReaderWriterLockSlim fileLock = GetFileLockByHash(pathHash);
 		fileLock.EnterReadLock();
 		try
 		{
-			(_, long backingSize, _) = GetBackingInfoFast(rel, fullPath, openBackingStream);
+			(_, long backingSize, _) = GetBackingInfoFastLazy(rel, ref fullPath, openBackingStream);
 			return Math.Max(backingSize, Math.Max(_ram.GetTrackedMaxFileSize(rel), Math.Max(_ssd.GetTrackedMaxFileSize(rel), GetInFlightMaxFileSize(rel))));
 		}
 		finally
@@ -656,8 +672,9 @@ public sealed class HybridCacheEngine : IDisposable
 	public int FlushFile(string relativePath, FileStream? openBackingStream = null)
 	{
 		string rel = BlockKey.NormalizeRelativePath(relativePath);
+		int pathHash = StringComparer.OrdinalIgnoreCase.GetHashCode(rel);
 		string fullPath = ResolveBackingPath(rel);
-		ReaderWriterLockSlim fileLock = GetFileLock(rel);
+		ReaderWriterLockSlim fileLock = GetFileLockByHash(pathHash);
 		fileLock.EnterWriteLock();
 		try
 		{
@@ -759,8 +776,9 @@ public sealed class HybridCacheEngine : IDisposable
 	public void TruncateFile(string relativePath, long newSize)
 	{
 		string rel = BlockKey.NormalizeRelativePath(relativePath);
+		int pathHash = StringComparer.OrdinalIgnoreCase.GetHashCode(rel);
 		string fullPath = ResolveBackingPath(rel);
-		ReaderWriterLockSlim fileLock = GetFileLock(rel);
+		ReaderWriterLockSlim fileLock = GetFileLockByHash(pathHash);
 		fileLock.EnterWriteLock();
 		try
 		{
@@ -1824,10 +1842,29 @@ public sealed class HybridCacheEngine : IDisposable
 		return RefreshBackingInfoLocked(rel, fullPath, openBackingStream);
 	}
 
+	private (bool Exists, long Size, long LastWriteUtcTicks) GetBackingInfoFastLazy(string rel, ref string? fullPath, FileStream? openBackingStream)
+	{
+		if (_statTtlStopwatchTicks > 0 && _statCache.TryGetValue(rel, out CachedBackingStat cached))
+		{
+			if (Stopwatch.GetTimestamp() - cached.CachedAtTimestamp <= _statTtlStopwatchTicks)
+			{
+				return (cached.Exists, cached.Size, cached.LastWriteUtcTicks);
+			}
+		}
+		fullPath ??= ResolveBackingPath(rel);
+		return RefreshBackingInfoLocked(rel, fullPath, openBackingStream);
+	}
+
 	private (bool Exists, long Size, long LastWriteUtcTicks) RefreshBackingInfoLocked(string rel, string fullPath, FileStream? openBackingStream)
 	{
 		(bool Exists, long Size, long LastWriteUtcTicks) result;
-		if (!File.Exists(fullPath))
+		if (openBackingStream != null &&
+		    OperatingSystem.IsWindows() &&
+		    TryGetFileInfoByHandle(openBackingStream.SafeFileHandle, out long handleSize, out long handleLastWriteTicks))
+		{
+			result = (true, Math.Max(handleSize, openBackingStream.Length), handleLastWriteTicks);
+		}
+		else if (!File.Exists(fullPath))
 		{
 			if (openBackingStream != null)
 			{
@@ -1954,9 +1991,8 @@ public sealed class HybridCacheEngine : IDisposable
 	private string ResolveBackingPath(string normalizedRelativePath)
 	{
 		string combined = Path.GetFullPath(Path.Combine(_targetRootFull, normalizedRelativePath));
-		string rootWithSep = _targetRootFull.EndsWith('\\') ? _targetRootFull : _targetRootFull + "\\";
-		if (!string.Equals(combined, _targetRootFull.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) &&
-		    !combined.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
+		if (!string.Equals(combined, _targetRootTrimmed, StringComparison.OrdinalIgnoreCase) &&
+		    !combined.StartsWith(_targetRootWithSep, StringComparison.OrdinalIgnoreCase))
 		{
 			throw new UnauthorizedAccessException($"Path escapes target root: {normalizedRelativePath}");
 		}
@@ -1971,6 +2007,11 @@ public sealed class HybridCacheEngine : IDisposable
 	private ReaderWriterLockSlim GetFileLock(string normalizedRelPath)
 	{
 		return _fileLockStripes[GetFileLockIndex(normalizedRelPath)];
+	}
+
+	private ReaderWriterLockSlim GetFileLockByHash(int pathHash)
+	{
+		return _fileLockStripes[(pathHash & 0x7FFFFFFF) & (FileLockStripeCount - 1)];
 	}
 
 	private async Task FlushLoopAsync(CancellationToken token)
@@ -2166,5 +2207,49 @@ public sealed class HybridCacheEngine : IDisposable
 	private void Log(string message)
 	{
 		OnLog?.Invoke(message);
+	}
+
+	[StructLayout(LayoutKind.Sequential)]
+	private struct BY_HANDLE_FILE_INFORMATION
+	{
+		public uint dwFileAttributes;
+		public uint ftCreationTimeLow;
+		public uint ftCreationTimeHigh;
+		public uint ftLastAccessTimeLow;
+		public uint ftLastAccessTimeHigh;
+		public uint ftLastWriteTimeLow;
+		public uint ftLastWriteTimeHigh;
+		public uint dwVolumeSerialNumber;
+		public uint nFileSizeHigh;
+		public uint nFileSizeLow;
+		public uint nNumberOfLinks;
+		public uint nFileIndexHigh;
+		public uint nFileIndexLow;
+	}
+
+	[DllImport("kernel32.dll", SetLastError = true)]
+	[return: MarshalAs(UnmanagedType.Bool)]
+	private static extern bool GetFileInformationByHandle(SafeFileHandle hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+
+	private static bool TryGetFileInfoByHandle(SafeFileHandle handle, out long fileSize, out long lastWriteUtcTicks)
+	{
+		fileSize = 0;
+		lastWriteUtcTicks = 0;
+		if (handle.IsInvalid || handle.IsClosed)
+		{
+			return false;
+		}
+		if (!GetFileInformationByHandle(handle, out BY_HANDLE_FILE_INFORMATION info))
+		{
+			return false;
+		}
+		long fileTime = ((long)info.ftLastWriteTimeHigh << 32) | info.ftLastWriteTimeLow;
+		if (fileTime < 0)
+		{
+			return false;
+		}
+		fileSize = ((long)info.nFileSizeHigh << 32) | info.nFileSizeLow;
+		lastWriteUtcTicks = DateTime.FromFileTimeUtc(fileTime).Ticks;
+		return true;
 	}
 }

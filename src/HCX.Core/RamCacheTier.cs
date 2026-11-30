@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Threading;
 
@@ -61,13 +62,43 @@ public sealed class RamCacheTier : IL1CacheTier
 		}
 	}
 
+	private const int MaxPooledBuffers = 512;
+
 	private readonly Shard[] _shards;
 	private readonly int _shardMask;
 	private readonly int _blockSize;
 	private readonly int _maxBlocks;
+	private readonly ConcurrentBag<byte[]> _bufferPool = new ConcurrentBag<byte[]>();
+	private int _pooledBufferCount;
 	private int _totalBlocks;
 	private int _totalDirtyCount;
 	private bool _disposed;
+
+	private byte[] RentBlockBuffer()
+	{
+		if (_bufferPool.TryTake(out byte[]? reused))
+		{
+			Interlocked.Decrement(ref _pooledBufferCount);
+			return reused;
+		}
+		return new byte[_blockSize];
+	}
+
+	public void ReturnBuffer(byte[]? buffer)
+	{
+		if (buffer == null || buffer.Length != _blockSize || _disposed)
+		{
+			return;
+		}
+		if (Interlocked.Increment(ref _pooledBufferCount) <= MaxPooledBuffers)
+		{
+			_bufferPool.Add(buffer);
+		}
+		else
+		{
+			Interlocked.Decrement(ref _pooledBufferCount);
+		}
+	}
 
 	public int BlockSize => _blockSize;
 	public int MaxBlocks => _maxBlocks;
@@ -164,6 +195,7 @@ public sealed class RamCacheTier : IL1CacheTier
 				    (stale.BackingFileSize != currentBackingSize || stale.BackingLastWriteUtcTicks != currentBackingTicks))
 				{
 					RemoveEntryLocked(shard, stale);
+					ReturnBuffer(stale.Data);
 					invalidatedStale = true;
 				}
 			}
@@ -354,8 +386,13 @@ public sealed class RamCacheTier : IL1CacheTier
 		long utcTicks,
 		double aiScore)
 	{
-		byte[] buffer = new byte[_blockSize];
-		blockData.Slice(0, Math.Min(blockData.Length, _blockSize)).CopyTo(buffer);
+		byte[] buffer = RentBlockBuffer();
+		int copyLen = Math.Min(blockData.Length, _blockSize);
+		blockData.Slice(0, copyLen).CopyTo(buffer);
+		if (copyLen < _blockSize)
+		{
+			Array.Clear(buffer, copyLen, _blockSize - copyLen);
+		}
 		Entry created = new Entry
 		{
 			Key = key,
@@ -571,6 +608,7 @@ public sealed class RamCacheTier : IL1CacheTier
 			if (shard.Map.TryGetValue(key, out Entry? e))
 			{
 				RemoveEntryLocked(shard, e);
+				ReturnBuffer(e.Data);
 			}
 		}
 		finally
@@ -597,6 +635,7 @@ public sealed class RamCacheTier : IL1CacheTier
 					if (shard.Map.TryGetValue(k, out Entry? e))
 					{
 						RemoveEntryLocked(shard, e);
+						ReturnBuffer(e.Data);
 					}
 				}
 			}
@@ -828,6 +867,8 @@ public sealed class RamCacheTier : IL1CacheTier
 		}
 		Volatile.Write(ref _totalBlocks, 0);
 		Volatile.Write(ref _totalDirtyCount, 0);
+		_bufferPool.Clear();
+		Volatile.Write(ref _pooledBufferCount, 0);
 	}
 
 	public void Dispose()

@@ -353,7 +353,9 @@ public sealed class HcxFileSystem : FileSystemBase
 			ThrowIoExceptionWithWin32(87); // ERROR_INVALID_PARAMETER
 		}
 		FileStream? stream = desc.Stream;
-		long currentSize = _engine.GetEffectiveFileSize(desc.RelativePath, stream);
+		long currentSize = (writeToEndOfFile || constrainedIo)
+			? _engine.GetEffectiveFileSize(desc.RelativePath, stream)
+			: 0L;
 
 		if (constrainedIo)
 		{

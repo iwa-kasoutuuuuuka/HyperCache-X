@@ -7,7 +7,7 @@
 ## v2.4.0 の主な新機能
 
 - **稼働中 `HCX.App` ↔ `HCX.Mcp` ライブ連携（Named Pipe IPC）**:
-  - 現ユーザー SID のみにアクセス許可を絞ったローカル Named Pipe（`HcxControlPipeServer`）を `HCX.App` に搭載。Antigravity / Claude Code から稼働中の `HCX.App` 本体のリアルタイム統計取得（`hcx_live_app_status`）、即時同期（`hcx_live_app_sync`）、事前ウォームアップ（`hcx_warm_path`）、ホットファイル Top 10 取得（`hcx_get_hot_files`）が可能です。
+  - 現ユーザー SID のみにアクセス許可を絞ったローカル Named Pipe（`HcxControlPipeServer`）を `HCX.App` に搭載。Antigravity / Claude Code から稼働中の `HCX.App` 本体のエンジン起動・WinFsp マウント（`hcx_live_app_start`）、安全停止（`hcx_live_app_stop`）、安全終了（`hcx_live_app_exit`）、リアルタイム統計取得（`hcx_live_app_status`）、即時同期（`hcx_live_app_sync`）、事前ウォームアップ（`hcx_warm_path`）、ホットファイル Top 10 取得（`hcx_get_hot_files`）が可能です。
 - **事前ウォームアップ（Pre-Warm）＆ ホットファイルピン留め（Pinning）**:
   - ゲームのアセットフォルダや開発プロジェクトを起動前に一括先読みし、L1 優先ピン留めでコールドスタートを解消します（UI ボタン＋MCP ツール両対応）。
 - **永続 RAM ディスクモード（終了時自動保存・起動時自動復元）**:
@@ -16,8 +16,11 @@
   - `Balanced` / `Gaming` / `Development` / `MediaEditing` の 4 プリセットを搭載。動画・圧縮アーカイブ（`.mp4`, `.mkv`, `.zip` 等）は先頭から即バイパスして汚染を防ぎ、`.pak`, `.dll`, `.db`, `.cs` 等を初回から L1 優先昇格します。
 - **アイドル時先行フラッシュ & バッテリー低下時セーフモード**:
   - Write-Back 稼働中でも I/O が途切れたアイドル時（既定 3 秒）に Dirty ブロックを先行同期。ノート PC でバッテリー残量 ≦ 20% になると自動で `WriteThrough` へ切替＆即時 `SyncAll()` します。
-- **ホットファイル Top 10 可視化・60 秒リアルタイムスパークライン・JSON レポート出力**:
-  - スループット／ヒット率の 60 秒推移グラフ、ホットファイル Top 10 表示、診断レポート JSON エクスポートをダッシュボードに追加。
+- **ホットファイル Top 10 可視化・60 秒リアルタイムスパークライン・固定アクションバー UI・JSON レポート出力**:
+  - スループット／ヒット率の 60 秒推移グラフ、ホットファイル Top 10 表示、スクロール不要で常に「エンジンの起動」等へアクセスできる固定アクションバー UI、診断レポート JSON エクスポートをダッシュボードに追加。
+- **WinFsp 実機互換性修正**:
+  - 内蔵 RAM ディスク（`InMemoryVolumeStore`）の既定セキュリティ記述子に WinFsp カーネル（`SeAssignSecurityEx`）必須の Owner / Group SID（SDDL）を付与し、実マウント環境でのファイル作成エラーを解消。
+  - 仮想ドライブ（`HcxFileSystem`）の削除処理を `CanDelete` の属性・空ディレクトリ事前検証＋`Cleanup(CleanupDelete)` でのハンドル解放後削除へ刷新し、`DELETE` 権限単独オープン時の `File.Delete` I/O エラーを解消。
 - **ホットパス高速化（ロックフリー・ゼロアロケーション最適化）**:
   - `CacheFilterRules`: `FrozenSet<string>` Copy-on-Write スナップショット + `ReadOnlySpan<char>` ルックアップによる完全ロックフリー／ゼロアロケーション化＋HDD ミス時遅延評価。
   - `HybridCacheEngine` / `BlockKey`: `_pathHash` 事前計算（`GetHashCode` O(1) 化）、正規化済みパスのゼロアロケーション高速パス、L1/L2 ヒット時の `Path.GetFullPath` 遅延スキップ、ビット演算によるブロック索引計算（`>> _blockShift` / `& _blockMask`）、Win32 `GetFileInformationByHandle` による 1 syscall メタデータ取得。

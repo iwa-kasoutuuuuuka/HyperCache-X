@@ -288,9 +288,26 @@ public sealed class HcxFileSystem : FileSystemBase
 		{
 			desc.Deleted = true;
 			_engine.InvalidateFile(desc.RelativePath);
-			SetDispositionInternal(desc, safe: true);
 			desc.Stream?.Dispose();
 			desc.Stream = null;
+			try
+			{
+				if (desc.DirInfo != null)
+				{
+					if (Directory.Exists(desc.FullPath))
+					{
+						Directory.Delete(desc.FullPath, recursive: false);
+					}
+				}
+				else if (File.Exists(desc.FullPath))
+				{
+					File.Delete(desc.FullPath);
+				}
+			}
+			catch
+			{
+			}
+			_engine.InvalidateBackingStatCache(desc.RelativePath);
 		}
 	}
 
@@ -455,7 +472,22 @@ public sealed class HcxFileSystem : FileSystemBase
 	public override int CanDelete(object fileNode, object fileDescObj, string fileName)
 	{
 		FileDesc desc = (FileDesc)fileDescObj;
-		SetDispositionInternal(desc, safe: false);
+		if (desc.DirInfo != null)
+		{
+			if (Directory.Exists(desc.FullPath))
+			{
+				foreach (string _ in Directory.EnumerateFileSystemEntries(desc.FullPath))
+				{
+					return STATUS_DIRECTORY_NOT_EMPTY;
+				}
+			}
+			return STATUS_SUCCESS;
+		}
+		uint attrs = GetFileAttributesW(desc.FullPath);
+		if (attrs != InvalidFileAttributes && (attrs & (uint)FileAttributes.ReadOnly) != 0)
+		{
+			return STATUS_CANNOT_DELETE;
+		}
 		return STATUS_SUCCESS;
 	}
 

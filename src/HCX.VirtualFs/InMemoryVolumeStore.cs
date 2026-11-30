@@ -1232,13 +1232,14 @@ public sealed class InMemoryVolumeStore
 
 	private static byte[] CreateDefaultSecurityDescriptor(bool isDirectory)
 	{
-		FileSystemSecurity sec = isDirectory ? new DirectorySecurity() : new FileSecurity();
-		SecurityIdentifier everyone = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
-		InheritanceFlags inherit = isDirectory
-			? InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit
-			: InheritanceFlags.None;
-		sec.AddAccessRule(new FileSystemAccessRule(everyone, FileSystemRights.FullControl, inherit, PropagationFlags.None, AccessControlType.Allow));
-		return sec.GetSecurityDescriptorBinaryForm();
+		// WinFsp kernel SeAssignSecurityEx requires Owner (O:) and Group (G:) in addition to DACL (D:).
+		string sddl = isDirectory
+			? "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;WD)"
+			: "O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)";
+		RawSecurityDescriptor rsd = new RawSecurityDescriptor(sddl);
+		byte[] binary = new byte[rsd.BinaryLength];
+		rsd.GetBinaryForm(binary, 0);
+		return binary;
 	}
 
 	private static bool WildcardMatch(string text, string pattern)

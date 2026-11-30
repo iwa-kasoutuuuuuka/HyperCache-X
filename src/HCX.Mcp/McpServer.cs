@@ -293,6 +293,31 @@ public sealed class HcxMcpServer : IDisposable
 				"hcx_live_app_sync",
 				"Trigger immediate SyncAll() on all active virtual drives in the live running HCX.App desktop instance via Named Pipe IPC.",
 				new JsonObject(),
+				Array.Empty<string>()),
+
+			BuildToolSchema(
+				"hcx_live_app_start",
+				"Start the hybrid cache acceleration engine (and mount the WinFsp virtual drive) inside the live running HCX.App desktop instance using its current UI settings or optional overrides.",
+				new JsonObject
+				{
+					["target_path"] = Prop("string", "Optional target directory override (defaults to current HCX.App UI selection)."),
+					["mount_point"] = Prop("string", "Optional drive letter override like 'O:' or empty string for no mount (defaults to current HCX.App UI selection)."),
+					["ram_mb"] = Prop("integer", "Optional L1 cache size in MB (0-65536)."),
+					["ssd_mb"] = Prop("integer", "Optional L2 SSD cache size in MB (0-262144)."),
+					["write_policy"] = Prop("string", "Optional WriteBack or WriteThrough.")
+				},
+				Array.Empty<string>()),
+
+			BuildToolSchema(
+				"hcx_live_app_stop",
+				"Safely stop all active acceleration engines and unmount virtual drives inside the live running HCX.App desktop instance.",
+				new JsonObject(),
+				Array.Empty<string>()),
+
+			BuildToolSchema(
+				"hcx_live_app_exit",
+				"Safely flush dirty blocks, save settings, unmount virtual drives, and exit the live running HCX.App desktop instance.",
+				new JsonObject(),
 				Array.Empty<string>())
 		};
 
@@ -329,6 +354,9 @@ public sealed class HcxMcpServer : IDisposable
 				"hcx_get_hot_files" => ToolGetHotFiles(args),
 				"hcx_live_app_status" => ToolLiveAppStatus(),
 				"hcx_live_app_sync" => ToolLiveAppSync(),
+				"hcx_live_app_start" => ToolLiveAppStart(args),
+				"hcx_live_app_stop" => ToolLiveAppStop(),
+				"hcx_live_app_exit" => ToolLiveAppExit(),
 				_ => throw new KeyNotFoundException($"Unknown tool: {toolName}")
 			};
 
@@ -693,6 +721,67 @@ public sealed class HcxMcpServer : IDisposable
 	private static object ToolLiveAppSync()
 	{
 		if (!HcxControlPipeClient.TrySend("sync_all", null, out JsonNode? data, out string? error))
+		{
+			throw new InvalidOperationException(error ?? "Failed to reach live HCX.App.");
+		}
+		return new { connected = true, result = data };
+	}
+
+	private static object ToolLiveAppStart(JsonElement args)
+	{
+		string? targetPath = GetOptionalSafeDirectory(args, "target_path", mustExist: true);
+		string? mountPoint = GetOptionalString(args, "mount_point");
+		if (!string.IsNullOrEmpty(mountPoint))
+		{
+			mountPoint = mountPoint.Trim();
+			if (mountPoint.Length != 2 || !char.IsAsciiLetter(mountPoint[0]) || mountPoint[1] != ':')
+			{
+				throw new ArgumentException("mount_point must be a drive letter such as 'O:' or empty string.");
+			}
+			mountPoint = char.ToUpperInvariant(mountPoint[0]) + ":";
+		}
+
+		int? ramMb = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("ram_mb", out JsonElement rm) && rm.TryGetInt32(out int rv)
+			? Math.Clamp(rv, 0, 65536)
+			: null;
+		int? ssdMb = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("ssd_mb", out JsonElement sm) && sm.TryGetInt32(out int sv)
+			? Math.Clamp(sv, 0, 262144)
+			: null;
+		string? writePolicy = GetOptionalString(args, "write_policy");
+		if (!string.IsNullOrWhiteSpace(writePolicy) &&
+		    !string.Equals(writePolicy, "WriteBack", StringComparison.OrdinalIgnoreCase) &&
+		    !string.Equals(writePolicy, "WriteThrough", StringComparison.OrdinalIgnoreCase))
+		{
+			throw new ArgumentException("write_policy must be 'WriteBack' or 'WriteThrough'.");
+		}
+
+		var payload = new
+		{
+			targetPath,
+			mountPoint,
+			ramMb,
+			ssdMb,
+			writePolicy
+		};
+		if (!HcxControlPipeClient.TrySend("start_engine", payload, out JsonNode? data, out string? error))
+		{
+			throw new InvalidOperationException(error ?? "Failed to reach live HCX.App.");
+		}
+		return new { connected = true, result = data };
+	}
+
+	private static object ToolLiveAppStop()
+	{
+		if (!HcxControlPipeClient.TrySend("stop_engine", null, out JsonNode? data, out string? error))
+		{
+			throw new InvalidOperationException(error ?? "Failed to reach live HCX.App.");
+		}
+		return new { connected = true, result = data };
+	}
+
+	private static object ToolLiveAppExit()
+	{
+		if (!HcxControlPipeClient.TrySend("exit_app", null, out JsonNode? data, out string? error))
 		{
 			throw new InvalidOperationException(error ?? "Failed to reach live HCX.App.");
 		}

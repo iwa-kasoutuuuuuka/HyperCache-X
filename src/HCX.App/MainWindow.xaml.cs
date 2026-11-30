@@ -1578,6 +1578,78 @@ public partial class MainWindow : Window
 					return res;
 				}
 
+				case "start_engine":
+				{
+					SessionProfile profile = BuildCurrentSessionProfileFromUi();
+					if (payload.ValueKind == JsonValueKind.Object)
+					{
+						if (payload.TryGetProperty("targetPath", out JsonElement tp) && tp.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(tp.GetString()))
+						{
+							profile.TargetPath = tp.GetString();
+						}
+						if (payload.TryGetProperty("mountPoint", out JsonElement mp) && mp.ValueKind == JsonValueKind.String)
+						{
+							profile.MountPoint = mp.GetString();
+						}
+						if (payload.TryGetProperty("ramMb", out JsonElement rm) && rm.TryGetInt64(out long rVal) && rVal >= 0 && rVal <= 65536)
+						{
+							profile.RamSizeMb = rVal;
+						}
+						if (payload.TryGetProperty("ssdMb", out JsonElement sm) && sm.TryGetInt64(out long sVal) && sVal >= 0 && sVal <= 262144)
+						{
+							profile.SsdSizeMb = sVal;
+						}
+						if (payload.TryGetProperty("writePolicy", out JsonElement wp) && wp.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(wp.GetString()))
+						{
+							profile.WritePolicy = wp.GetString()!;
+						}
+					}
+
+					int beforeCount = _sessions.Count;
+					StartEngineFromUi(profile, isAutoRestore: true);
+					if (_sessions.Count <= beforeCount)
+					{
+						throw new InvalidOperationException("Failed to start engine in HCX.App (check target path, WinFsp status, or existing active session for the same target).");
+					}
+
+					SaveCurrentSettings();
+					EngineSession started = _sessions[_sessions.Count - 1];
+					CacheStatsSnapshot snap = started.Engine.GetStatsSnapshot();
+					return new
+					{
+						started = true,
+						sessionCount = _sessions.Count,
+						started.DisplayLabel,
+						snap.TargetRootPath,
+						snap.MountPoint,
+						snap.L1BackendSummary,
+						writePolicy = snap.WritePolicy.ToString()
+					};
+				}
+
+				case "stop_engine":
+				{
+					int stoppedCount = _sessions.Count;
+					StopAllSessions();
+					SaveCurrentSettings();
+					UpdateStats();
+					RefreshMountPointOptions();
+					RefreshTrayMenu();
+					return new { stopped = true, stoppedSessionCount = stoppedCount };
+				}
+
+				case "exit_app":
+				{
+					Log("[MCP IPC] 安全終了リクエストを受信しました。");
+					Dispatcher.BeginInvoke(() =>
+					{
+						_isExplicitExit = true;
+						PerformSafeShutdown();
+						System.Windows.Application.Current?.Shutdown(0);
+					}, DispatcherPriority.Background);
+					return new { exiting = true, activeSessionsAtRequest = _sessions.Count };
+				}
+
 				default:
 					throw new ArgumentException($"Unknown IPC action: {action}");
 			}

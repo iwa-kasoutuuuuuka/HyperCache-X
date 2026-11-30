@@ -111,7 +111,7 @@
           </TextBlock.Effect>
         </TextBlock>
         <Border Background="#4FACFE" Padding="8,3" CornerRadius="4" VerticalAlignment="Bottom" Margin="12,0,0,6">
-          <TextBlock Text="3-TIER HYBRID + RAMDISK v2.2" Foreground="#FF000000" FontSize="10" FontWeight="Bold" />
+          <TextBlock Text="3-TIER HYBRID + RAMDISK v2.4" Foreground="#FF000000" FontSize="10" FontWeight="Bold" />
         </Border>
       </StackPanel>
       <StackPanel HorizontalAlignment="Right" VerticalAlignment="Center" Orientation="Horizontal">
@@ -212,34 +212,44 @@
         </Border>
       </Grid>
 
-      <!-- Right: Performance Monitor + 2-Tab Configuration -->
-      <ScrollViewer Grid.Column="1" VerticalScrollBarVisibility="Auto">
-        <StackPanel>
-          <Border Style="{StaticResource CardPanel}" Margin="0,0,0,12">
-            <StackPanel>
-              <TextBlock Text="パフォーマンスモニター" FontSize="12" Foreground="#888" Margin="0,0,0,8" FontWeight="Bold" />
-              <Grid>
-                <StackPanel>
-                  <TextBlock Text="リアルタイム I/O スループット (60秒推移)" FontSize="11" Foreground="#4FACFE" />
-                  <TextBlock x:Name="TxtThroughput" Text="0.0 MB/s" FontSize="26" FontWeight="Light" Foreground="#FFFFFFFF" />
-                </StackPanel>
-                <Border Background="#0D0D12" CornerRadius="6" Padding="4" HorizontalAlignment="Right" VerticalAlignment="Center" Width="136" Height="44">
-                  <Canvas x:Name="SparklineCanvas" Width="128" Height="36" ClipToBounds="True">
-                    <Polyline x:Name="HitRateSparkline" Stroke="#43E97B" StrokeThickness="1.2" Opacity="0.65" />
-                    <Polyline x:Name="ThroughputSparkline" Stroke="#4FACFE" StrokeThickness="1.8" />
-                  </Canvas>
-                </Border>
-              </Grid>
-              <Rectangle Height="1" Fill="#25252D" Margin="0,8" />
-              <TextBlock Text="エンジン統計" FontSize="11" Foreground="#8BC34A" Margin="0,0,0,2" />
-              <TextBlock x:Name="TxtStats" Text="待機中..." FontSize="12" Foreground="#E0E0E0" TextWrapping="Wrap" />
-            </StackPanel>
-          </Border>
+      <!-- Right: Performance Monitor + 2-Tab Configuration (Fixed Action Bar) -->
+      <Grid Grid.Column="1">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto" />
+          <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
 
-          <Border Style="{StaticResource CardPanel}">
-            <StackPanel>
-              <TabControl>
-                <TabItem Header="ハイブリッド加速">
+        <Border Grid.Row="0" Style="{StaticResource CardPanel}" Margin="0,0,0,12">
+          <StackPanel>
+            <TextBlock Text="パフォーマンスモニター" FontSize="12" Foreground="#888" Margin="0,0,0,8" FontWeight="Bold" />
+            <Grid>
+              <StackPanel>
+                <TextBlock Text="リアルタイム I/O スループット (60秒推移)" FontSize="11" Foreground="#4FACFE" />
+                <TextBlock x:Name="TxtThroughput" Text="0.0 MB/s" FontSize="26" FontWeight="Light" Foreground="#FFFFFFFF" />
+              </StackPanel>
+              <Border Background="#0D0D12" CornerRadius="6" Padding="4" HorizontalAlignment="Right" VerticalAlignment="Center" Width="136" Height="44">
+                <Canvas x:Name="SparklineCanvas" Width="128" Height="36" ClipToBounds="True">
+                  <Polyline x:Name="HitRateSparkline" Stroke="#43E97B" StrokeThickness="1.2" Opacity="0.65" />
+                  <Polyline x:Name="ThroughputSparkline" Stroke="#4FACFE" StrokeThickness="1.8" />
+                </Canvas>
+              </Border>
+            </Grid>
+            <Rectangle Height="1" Fill="#25252D" Margin="0,8" />
+            <TextBlock Text="エンジン統計" FontSize="11" Foreground="#8BC34A" Margin="0,0,0,2" />
+            <TextBlock x:Name="TxtStats" Text="待機中..." FontSize="12" Foreground="#E0E0E0" TextWrapping="Wrap" />
+          </StackPanel>
+        </Border>
+
+        <Border Grid.Row="1" Style="{StaticResource CardPanel}">
+          <TabControl>
+            <TabItem Header="ハイブリッド加速">
+              <Grid>
+                <Grid.RowDefinitions>
+                  <RowDefinition Height="*" />
+                  <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto" Padding="0,0,6,0">
                   <StackPanel>
                     <TextBlock Text="加速ターゲット (HDD / フォルダ)" FontSize="10" Margin="0,0,0,4" Foreground="#AAA" />
                     <Grid Margin="0,0,0,8">
@@ -338,7 +348,7 @@
                       </StackPanel>
                     </Grid>
 
-                    <Grid Margin="0,0,0,10">
+                    <Grid Margin="0,0,0,8">
                       <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="1.15*" />
                         <ColumnDefinition Width="0.85*" />
@@ -365,7 +375,7 @@
                     </Grid>
 
                     <TextBlock Text="ワークロード・フィルタプリセット" FontSize="10" Margin="0,0,0,4" Foreground="#AAA" />
-                    <ComboBox x:Name="WorkloadPresetCombo" SelectedIndex="0" Height="28" Margin="0,0,0,10" SelectionChanged="WorkloadPresetCombo_SelectionChanged">
+                    <ComboBox x:Name="WorkloadPresetCombo" SelectedIndex="0" Height="28" Margin="0,0,0,8" SelectionChanged="WorkloadPresetCombo_SelectionChanged">
                       <ComboBoxItem Content="バランス (標準: 動画/圧縮除外・DB/DLL優先)" Tag="Balanced" />
                       <ComboBoxItem Content="ゲーム向け (アセット/シェーダー優先)" Tag="Gaming" />
                       <ComboBoxItem Content="開発・ビルド向け (ソース/DLL/PDB/DB優先)" Tag="Development" />
@@ -377,9 +387,20 @@
                       <TextBlock Text="WinFsp 仮想ドライブ基盤:" FontSize="10" Foreground="#888" VerticalAlignment="Center" />
                       <TextBlock x:Name="TxtWinFspStatus" Text="確認中..." FontSize="10" Foreground="#FFAA00" FontWeight="Bold" HorizontalAlignment="Right" VerticalAlignment="Center" />
                     </DockPanel>
-                    <Button x:Name="BtnSetupWinFsp" Content="WinFsp セットアップ / 状態更新" Height="26" Margin="0,0,0,10" FontSize="10" Click="BtnSetupWinFsp_Click" />
+                    <Button x:Name="BtnSetupWinFsp" Content="WinFsp セットアップ / 状態更新" Height="26" Margin="0,0,0,8" FontSize="10" Click="BtnSetupWinFsp_Click" />
 
-                    <Button x:Name="BtnStart" Content="エンジンの起動" Height="38" Margin="0,0,0,8" FontWeight="Bold" Foreground="#FF000000" Click="BtnStart_Click">
+                    <StackPanel Orientation="Vertical" Margin="0,2,0,4">
+                      <CheckBox x:Name="ChkAutoRestore" Content="前回設定を記憶・起動時に自動復元" Foreground="#AAA" FontSize="10" Margin="0,0,0,4" Click="ChkAutoRestore_Click" />
+                      <CheckBox x:Name="ChkAutoStartWindows" Content="Windows 起動時にトレイ常駐 (--minimized)" Foreground="#AAA" FontSize="10" Margin="0,0,0,4" Click="ChkAutoStartWindows_Click" />
+                      <CheckBox x:Name="ChkBatterySafe" Content="バッテリー低下時(≦20%)に自動 WriteThrough 保護" IsChecked="True" Foreground="#AAA" FontSize="10" />
+                    </StackPanel>
+                  </StackPanel>
+                </ScrollViewer>
+
+                <!-- Fixed Action Bar (Hybrid Acceleration) -->
+                <Border Grid.Row="1" BorderBrush="#25252D" BorderThickness="0,1,0,0" Padding="0,10,0,0" Margin="0,8,0,0">
+                  <StackPanel>
+                    <Button x:Name="BtnStart" Content="エンジンの起動" Height="36" Margin="0,0,0,6" FontWeight="Bold" Foreground="#FF000000" Click="BtnStart_Click">
                       <Button.Background>
                         <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
                           <GradientStop Color="#4FACFE" Offset="0" />
@@ -388,46 +409,49 @@
                       </Button.Background>
                     </Button>
 
-                    <Grid Margin="0,0,0,8">
+                    <Grid Margin="0,0,0,6">
                       <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
                       </Grid.ColumnDefinitions>
-                      <Button x:Name="BtnSyncNow" Grid.Column="0" Content="今すぐ同期" Height="30" Margin="0,0,4,0" IsEnabled="False" FontSize="11" Click="BtnSyncNow_Click" />
-                      <Button x:Name="BtnBenchmark" Grid.Column="1" Content="実測ベンチマーク" Height="30" Margin="4,0,0,0" FontSize="11" Click="BtnBenchmark_Click" />
+                      <Button x:Name="BtnSyncNow" Grid.Column="0" Content="今すぐ同期" Height="28" Margin="0,0,3,0" IsEnabled="False" FontSize="10" Padding="4,2" Click="BtnSyncNow_Click" />
+                      <Button x:Name="BtnStop" Grid.Column="1" Content="エンジン停止" Height="28" Margin="3,0,3,0" IsEnabled="False" FontSize="10" Padding="4,2" Foreground="#CCC" Click="BtnStop_Click" />
+                      <Button x:Name="BtnBenchmark" Grid.Column="2" Content="ベンチマーク" Height="28" Margin="3,0,0,0" FontSize="10" Padding="4,2" Click="BtnBenchmark_Click" />
                     </Grid>
 
-                    <Grid Margin="0,0,0,8">
+                    <Grid>
                       <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="1.45*" />
+                        <ColumnDefinition Width="0.55*" />
                       </Grid.ColumnDefinitions>
-                      <Button x:Name="BtnStop" Grid.Column="0" Content="加速エンジン停止" Height="30" Margin="0,0,4,0" IsEnabled="False" Foreground="#CCC" Click="BtnStop_Click" />
-                      <Button x:Name="BtnClearL2Cache" Grid.Column="1" Content="L2 キャッシュ消去" Height="30" Margin="4,0,0,0" FontSize="11" Foreground="#CCC" Click="BtnClearL2Cache_Click" />
+                      <Button x:Name="BtnWarmPath" Grid.Column="0" Content="事前ウォームアップ (先読み)" Height="26" Margin="0,0,3,0" IsEnabled="False" FontSize="10" Padding="6,2" Foreground="#43E97B" Click="BtnWarmPath_Click" />
+                      <Button x:Name="BtnClearL2Cache" Grid.Column="1" Content="L2 消去" Height="26" Margin="3,0,0,0" FontSize="10" Padding="4,2" Foreground="#CCC" Click="BtnClearL2Cache_Click" />
                     </Grid>
-
-                    <Button x:Name="BtnWarmPath" Content="事前ウォームアップ (フォルダ/ファイル先読み)" Height="28" Margin="0,0,0,8" IsEnabled="False" FontSize="10" Foreground="#43E97B" Click="BtnWarmPath_Click" />
-
-                    <StackPanel Orientation="Vertical" Margin="0,2,0,0">
-                      <CheckBox x:Name="ChkAutoRestore" Content="前回設定を記憶・起動時に自動復元" Foreground="#AAA" FontSize="10" Margin="0,0,0,4" Click="ChkAutoRestore_Click" />
-                      <CheckBox x:Name="ChkAutoStartWindows" Content="Windows 起動時にトレイ常駐 (--minimized)" Foreground="#AAA" FontSize="10" Margin="0,0,0,4" Click="ChkAutoStartWindows_Click" />
-                      <CheckBox x:Name="ChkBatterySafe" Content="バッテリー低下時(≦20%)に自動 WriteThrough 保護" IsChecked="True" Foreground="#AAA" FontSize="10" />
-                    </StackPanel>
                   </StackPanel>
-                </TabItem>
+                </Border>
+              </Grid>
+            </TabItem>
 
-                <TabItem Header="内蔵 RAMディスク">
+            <TabItem Header="内蔵 RAMディスク">
+              <Grid>
+                <Grid.RowDefinitions>
+                  <RowDefinition Height="*" />
+                  <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+
+                <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Auto" Padding="0,0,6,0">
                   <StackPanel>
-                    <Border Background="#121824" BorderBrush="#26405C" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,12">
+                    <Border Background="#121824" BorderBrush="#26405C" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,10">
                       <StackPanel>
                         <TextBlock Text="既存 RAMディスク検出状態" FontSize="10" Foreground="#4FACFE" FontWeight="Bold" Margin="0,0,0,4" />
                         <TextBlock x:Name="TxtExistingRamDiskInfo" Text="確認中..." FontSize="11" Foreground="#DCE8F5" TextWrapping="Wrap" />
                       </StackPanel>
                     </Border>
 
-                    <TextBlock Text="新規 WinFsp RAMディスク作成 (揮発性)" FontSize="11" FontWeight="Bold" Foreground="#CCC" Margin="0,0,0,8" />
+                    <TextBlock Text="新規 WinFsp RAMディスク作成 (揮発性 / 任意永続化)" FontSize="11" FontWeight="Bold" Foreground="#CCC" Margin="0,0,0,8" />
 
-                    <Grid Margin="0,0,0,10">
+                    <Grid Margin="0,0,0,8">
                       <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="*" />
@@ -463,17 +487,6 @@
                     </Grid>
                     <CheckBox x:Name="ChkRamDiskPersist" Content="終了時に自動保存・次回起動時に自動復元する" Foreground="#AAA" FontSize="10" Margin="0,0,0,10" />
 
-                    <Button x:Name="BtnCreateRamDisk" Content="RAMディスクを作成・マウント" Height="38" Margin="0,0,0,8" FontWeight="Bold" Foreground="#FF000000" Click="BtnCreateRamDisk_Click">
-                      <Button.Background>
-                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
-                          <GradientStop Color="#43E97B" Offset="0" />
-                          <GradientStop Color="#38F9D7" Offset="1" />
-                        </LinearGradientBrush>
-                      </Button.Background>
-                    </Button>
-
-                    <Button x:Name="BtnUnmountAllRamDisks" Content="作成した RAMディスクをすべて解除" Height="30" IsEnabled="False" Margin="0,0,0,12" Click="BtnUnmountAllRamDisks_Click" />
-
                     <Border Background="#111117" BorderBrush="#25252D" BorderThickness="1" CornerRadius="6" Padding="10">
                       <StackPanel>
                         <TextBlock Text="稼働中の HCX RAMディスク" FontSize="10" Foreground="#888" FontWeight="Bold" Margin="0,0,0,4" />
@@ -481,12 +494,27 @@
                       </StackPanel>
                     </Border>
                   </StackPanel>
-                </TabItem>
-              </TabControl>
-            </StackPanel>
-          </Border>
-        </StackPanel>
-      </ScrollViewer>
+                </ScrollViewer>
+
+                <!-- Fixed Action Bar (RAMDisk) -->
+                <Border Grid.Row="1" BorderBrush="#25252D" BorderThickness="0,1,0,0" Padding="0,10,0,0" Margin="0,8,0,0">
+                  <StackPanel>
+                    <Button x:Name="BtnCreateRamDisk" Content="RAMディスクを作成・マウント" Height="36" Margin="0,0,0,6" FontWeight="Bold" Foreground="#FF000000" Click="BtnCreateRamDisk_Click">
+                      <Button.Background>
+                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                          <GradientStop Color="#43E97B" Offset="0" />
+                          <GradientStop Color="#38F9D7" Offset="1" />
+                        </LinearGradientBrush>
+                      </Button.Background>
+                    </Button>
+                    <Button x:Name="BtnUnmountAllRamDisks" Content="作成した RAMディスクをすべて解除" Height="28" IsEnabled="False" FontSize="11" Click="BtnUnmountAllRamDisks_Click" />
+                  </StackPanel>
+                </Border>
+              </Grid>
+            </TabItem>
+          </TabControl>
+        </Border>
+      </Grid>
     </Grid>
 
     <!-- Footer -->

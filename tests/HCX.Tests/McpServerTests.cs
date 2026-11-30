@@ -64,13 +64,13 @@ public sealed class McpServerTests : IDisposable
 			Assert.True(doc.RootElement.TryGetProperty("result", out _));
 		}
 
-		// 4. tools/list returns all 12 HCX tools
+		// 4. tools/list returns all 15 HCX tools
 		string? listRaw = server.ProcessMessage("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""");
 		Assert.NotNull(listRaw);
 		using (JsonDocument doc = JsonDocument.Parse(listRaw!))
 		{
 			JsonElement tools = doc.RootElement.GetProperty("result").GetProperty("tools");
-			Assert.Equal(12, tools.GetArrayLength());
+			Assert.Equal(15, tools.GetArrayLength());
 			string[] names = tools.EnumerateArray().Select(t => t.GetProperty("name").GetString()!).ToArray();
 			Assert.Contains("hcx_get_system_info", names);
 			Assert.Contains("hcx_run_benchmark", names);
@@ -80,6 +80,9 @@ public sealed class McpServerTests : IDisposable
 			Assert.Contains("hcx_get_hot_files", names);
 			Assert.Contains("hcx_live_app_status", names);
 			Assert.Contains("hcx_live_app_sync", names);
+			Assert.Contains("hcx_live_app_start", names);
+			Assert.Contains("hcx_live_app_stop", names);
+			Assert.Contains("hcx_live_app_exit", names);
 		}
 
 		// 5. Parse error (-32700) and unknown method (-32601)
@@ -107,6 +110,21 @@ public sealed class McpServerTests : IDisposable
 		string? rawErr = server.ProcessMessage("""{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"hcx_start_session","arguments":{"target_path":"\\\\.\\PhysicalDrive0"}}}""");
 		Assert.NotNull(rawErr);
 		using (JsonDocument doc = JsonDocument.Parse(rawErr!))
+		{
+			Assert.True(doc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean());
+		}
+
+		// Security: reject invalid mount_point and raw device path in hcx_live_app_start
+		string? badMount = server.ProcessMessage("""{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"hcx_live_app_start","arguments":{"mount_point":"INVALID"}}}""");
+		Assert.NotNull(badMount);
+		using (JsonDocument doc = JsonDocument.Parse(badMount!))
+		{
+			Assert.True(doc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean());
+		}
+
+		string? badLiveTarget = server.ProcessMessage("""{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"hcx_live_app_start","arguments":{"target_path":"\\\\.\\PhysicalDrive0"}}}""");
+		Assert.NotNull(badLiveTarget);
+		using (JsonDocument doc = JsonDocument.Parse(badLiveTarget!))
 		{
 			Assert.True(doc.RootElement.GetProperty("result").GetProperty("isError").GetBoolean());
 		}

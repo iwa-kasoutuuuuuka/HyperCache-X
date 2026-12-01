@@ -58,7 +58,6 @@ public sealed class SsdFileCacheTier : IDisposable
 		public readonly Dictionary<string, long> DirtyMaxEndByFile = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
 		public readonly int MaxSlots;
 		public long AccessClock;
-		public int ReadSampleCounter;
 		public int EvictCursor;
 		public int DirtyCount;
 
@@ -90,6 +89,7 @@ public sealed class SsdFileCacheTier : IDisposable
 	public int MaxSlots => _maxSlots;
 	public int ShardCount => _shards.Length;
 	public bool IsEnabled => _handle != null && _maxSlots > 0 && !_disposed;
+	public bool HasDirtyBlocks => Volatile.Read(ref _totalDirtyCount) > 0;
 
 	public SsdFileCacheTier(string cacheDirectory, string instanceId, long capacityBytes, int blockSizeBytes)
 	{
@@ -196,7 +196,7 @@ public sealed class SsdFileCacheTier : IDisposable
 					{
 						long stamp = Interlocked.Increment(ref shard.AccessClock);
 						Volatile.Write(ref entry.LastAccessStamp, stamp);
-						if ((unchecked(++shard.ReadSampleCounter) & 15) == 0)
+						if ((stamp & 15) == 0)
 						{
 							Volatile.Write(ref entry.LastAccessUtcTicks, DateTime.UtcNow.Ticks);
 						}

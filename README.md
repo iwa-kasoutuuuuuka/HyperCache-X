@@ -18,14 +18,16 @@
   - Write-Back 稼働中でも I/O が途切れたアイドル時（既定 3 秒）に Dirty ブロックを先行同期。ノート PC でバッテリー残量 ≦ 20% になると自動で `WriteThrough` へ切替＆即時 `SyncAll()` します。
 - **ホットファイル Top 10 可視化・60 秒リアルタイムスパークライン・固定アクションバー UI・JSON レポート出力**:
   - スループット／ヒット率の 60 秒推移グラフ、ホットファイル Top 10 表示、スクロール不要で常に「エンジンの起動」等へアクセスできる固定アクションバー UI、診断レポート JSON エクスポートをダッシュボードに追加。
-- **WinFsp 実機互換性修正**:
+- **WinFsp 実機互換性・ドライブ直下マウント修正**:
+  - ドライブ直下（`D:\` / `E:\` 等）を加速ターゲットにした際、`TrimEnd('\\')` によりプロセスのカレントディレクトリ相対表記（`E:`）へ化けていた不具合を `CacheOptions.NormalizeDirectoryPath` で解消。
   - 内蔵 RAM ディスク（`InMemoryVolumeStore`）の既定セキュリティ記述子に WinFsp カーネル（`SeAssignSecurityEx`）必須の Owner / Group SID（SDDL）を付与し、実マウント環境でのファイル作成エラーを解消。
-  - 仮想ドライブ（`HcxFileSystem`）の削除処理を `CanDelete` の属性・空ディレクトリ事前検証＋`Cleanup(CleanupDelete)` でのハンドル解放後削除へ刷新し、`DELETE` 権限単独オープン時の `File.Delete` I/O エラーを解消。
-- **ホットパス高速化（ロックフリー・ゼロアロケーション最適化）**:
+  - 仮想ドライブ（`HcxFileSystem`）の削除処理を `CanDelete` の属性・空ディレクトリ事前検証＋`Cleanup(CleanupDelete)` でのハンドル解放後削除へ刷新し、保護フォルダ（`System Volume Information` 等）の例外も `STATUS_ACCESS_DENIED` へ正規マッピング。
+  - `Create` / `SetBasicInfo` / `SetFileSize`（ファイル拡張時）での Stat キャッシュ即時更新を徹底。
+- **ホットパス高速化（ロックフリー・ゼロアロケーション・N+1 排除）**:
+  - `HcxFileSystem`: フォルダ列挙（`ReadDirectoryEntry`）での N+1 `GetEffectiveFileSize` 呼び出しを排除（Dirty ブロックが無い通常時はロック・システムコール・文字列生成ゼロ化＋ジェネリック配列ソート化）、Win32 `GetFileSecurityW` P/Invoke による高速バイナリ ACL 取得、通常 `Write` 時の不要な ReadLock 削除。
   - `CacheFilterRules`: `FrozenSet<string>` Copy-on-Write スナップショット + `ReadOnlySpan<char>` ルックアップによる完全ロックフリー／ゼロアロケーション化＋HDD ミス時遅延評価。
-  - `HybridCacheEngine` / `BlockKey`: `_pathHash` 事前計算（`GetHashCode` O(1) 化）、正規化済みパスのゼロアロケーション高速パス、L1/L2 ヒット時の `Path.GetFullPath` 遅延スキップ、ビット演算によるブロック索引計算（`>> _blockShift` / `& _blockMask`）、Win32 `GetFileInformationByHandle` による 1 syscall メタデータ取得。
-  - `HcxFileSystem.Write`: 通常書き込み時の不要な `GetEffectiveFileSize` ReadLock 呼び出しを削減。
-  - `RamCacheTier`: 有界 64 KB ブロックバッファ再利用プール（最大 512 バッファ = 32 MB、再利用時末尾ゼロクリア＆`Clear`/`Dispose` 時即時解放）による GC 負荷軽減。
+  - `HybridCacheEngine` / `BlockKey`: `_pathHash` 事前計算（`GetHashCode` O(1) 化）、正規化済みパスのゼロアロケーション高速パス、L1/L2 ヒット時の `Path.GetFullPath` 遅延スキップ、In-Flight 退避のファイル別 O(1) 判定、`DateTime.UtcNow` サンプリング遅延取得、ビット演算によるブロック索引計算（`>> _blockShift` / `& _blockMask`）、Win32 `GetFileInformationByHandle` による 1 syscall メタデータ取得。
+  - `RamCacheTier` / `InMemoryVolumeStore` / `MetadataManager` / `HcxControlIpc`: 64 KB ブロック／ページ有界再利用プール（返却時ゼロクリア・`Clear` 時解放）、`GetAlternateLookup<ReadOnlySpan<char>>()` によるゼロアロケーション探索、`ArrayPool` + `BinaryPrimitives` メタデータ読み書き、Named Pipe チャンク読み取り化。
 
 ### 速度向上の目安（HCX 非使用時との比較）
 
@@ -119,7 +121,7 @@ claude mcp add hypercache-x -- "E:\HCX\src\HCX.Mcp\bin\Release\net10.0-windows\H
 - [`src/HCX.VirtualFs`](src/HCX.VirtualFs/HCX.VirtualFs.csproj): WinFsp 仮想 FS・永続化対応内蔵 RAM ディスク (`HcxFileSystem`, `InMemoryVolumeStore`, `MemoryFileSystem`, `RamDiskHost`, `WinFspRuntime`)
 - [`src/HCX.App`](src/HCX.App/HCX.App.csproj): ダークモード WPF ダッシュボード（32×8 ヒートマップ、60 秒スパークライン、ホットファイル Top 10、事前ウォームアップ、永続 RAMDisk、バッテリー保護、ライブ MCP IPC）
 - [`src/HCX.Mcp`](src/HCX.Mcp/HCX.Mcp.csproj): 外部依存ゼロの MCP stdio サーバー（17 ツール）
-- [`tests/HCX.Tests`](tests/HCX.Tests/HCX.Tests.csproj): xUnit 自動テストスイート（**72 件** — セキュリティ回帰・Named Pipe IPC・Pre-Warm・永続 RAMDisk・シャード並列・ロックフリー最適化・MCP 17 ツール検証を含む）
+- [`tests/HCX.Tests`](tests/HCX.Tests/HCX.Tests.csproj): xUnit 自動テストスイート（**78 件** — セキュリティ回帰・ドライブ直下マウント回帰・Named Pipe IPC・Pre-Warm・永続 RAMDisk・シャード並列・ロックフリー最適化・MCP 17 ツール検証を含む）
 
 ### ビルド・テスト・配布コマンド
 

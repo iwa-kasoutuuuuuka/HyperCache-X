@@ -1,6 +1,6 @@
 using System;
 using System.Buffers;
-using System.Collections;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
@@ -20,17 +20,29 @@ public sealed class HcxFileSystem : FileSystemBase
 	private const int AllocationUnit = 4096;
 
 	private readonly string _rootPath;
+	private readonly string _rootWithSep;
+	private readonly string _rootTrimmed;
 	private readonly HybridCacheEngine _engine;
 	private readonly string _volumeLabel;
-	private static readonly DirectoryEntryComparer EntryComparer = new DirectoryEntryComparer();
-
-	private sealed class DirectoryEntryComparer : IComparer
+	private readonly struct DirEntry
 	{
-		public int Compare(object? x, object? y)
+		public readonly string Name;
+		public readonly FileSystemInfo Info;
+
+		public DirEntry(string name, FileSystemInfo info)
 		{
-			string? left = x is DictionaryEntry de1 ? de1.Key as string : null;
-			string? right = y is DictionaryEntry de2 ? de2.Key as string : null;
-			return string.Compare(left, right, StringComparison.OrdinalIgnoreCase);
+			Name = name;
+			Info = info;
+		}
+	}
+
+	private sealed class DirEntryComparer : IComparer<DirEntry>
+	{
+		public static readonly DirEntryComparer Instance = new DirEntryComparer();
+
+		public int Compare(DirEntry x, DirEntry y)
+		{
+			return string.Compare(x.Name, y.Name, StringComparison.OrdinalIgnoreCase);
 		}
 	}
 
@@ -40,7 +52,7 @@ public sealed class HcxFileSystem : FileSystemBase
 		public DirectoryInfo? DirInfo;
 		public string FullPath;
 		public string RelativePath;
-		public DictionaryEntry[]? FileSystemInfos;
+		public DirEntry[]? FileSystemInfos;
 		public bool Deleted;
 
 		public FileDesc(FileStream stream, string fullPath, string relativePath)
@@ -61,12 +73,26 @@ public sealed class HcxFileSystem : FileSystemBase
 	public HcxFileSystem(HybridCacheEngine engine, string volumeLabel = "HyperCache X")
 	{
 		_engine = engine ?? throw new ArgumentNullException(nameof(engine));
-		_rootPath = Path.GetFullPath(engine.TargetRootPath).TrimEnd('\\');
+		_rootPath = CacheOptions.NormalizeDirectoryPath(engine.TargetRootPath);
+		_rootWithSep = _rootPath.EndsWith('\\') ? _rootPath : _rootPath + "\\";
+		_rootTrimmed = _rootPath.TrimEnd('\\');
 		_volumeLabel = string.IsNullOrWhiteSpace(volumeLabel) ? "HyperCache X" : volumeLabel;
 	}
 
 	public override int ExceptionHandler(Exception ex)
 	{
+		if (ex is UnauthorizedAccessException or System.Security.SecurityException)
+		{
+			return STATUS_ACCESS_DENIED;
+		}
+		if (ex is FileNotFoundException)
+		{
+			return STATUS_OBJECT_NAME_NOT_FOUND;
+		}
+		if (ex is DirectoryNotFoundException)
+		{
+			return STATUS_OBJECT_PATH_NOT_FOUND;
+		}
 		int hr = ex.HResult;
 		if ((hr & 0xFFFF0000) == unchecked((int)0x80070000))
 		{
@@ -125,18 +151,20 @@ public sealed class HcxFileSystem : FileSystemBase
 		}
 
 		fileAttributes = attrs;
-		if ((attrs & (uint)FileAttributes.Directory) != 0)
+		if (securityDescriptor != null)
 		{
-			if (securityDescriptor != null)
+			if (TryGetFileSecurityFast(fullPath, out byte[]? fastSd) && fastSd != null)
+			{
+				securityDescriptor = fastSd;
+			}
+			else if ((attrs & (uint)FileAttributes.Directory) != 0)
 			{
 				securityDescriptor = new DirectoryInfo(fullPath).GetAccessControl().GetSecurityDescriptorBinaryForm();
 			}
-			return STATUS_SUCCESS;
-		}
-
-		if (securityDescriptor != null)
-		{
-			securityDescriptor = new System.IO.FileInfo(fullPath).GetAccessControl().GetSecurityDescriptorBinaryForm();
+			else
+			{
+				securityDescriptor = new System.IO.FileInfo(fullPath).GetAccessControl().GetSecurityDescriptorBinaryForm();
+			}
 		}
 		return STATUS_SUCCESS;
 	}
@@ -190,6 +218,7 @@ public sealed class HcxFileSystem : FileSystemBase
 				}
 			}
 
+			_engine.InvalidateBackingStatCache(rel);
 			fileNode = null!;
 			fileDescOut = desc;
 			normalizedName = null!;
@@ -246,6 +275,7 @@ public sealed class HcxFileSystem : FileSystemBase
 				desc = new FileDesc(new DirectoryInfo(fullPath), fullPath, rel);
 			}
 
+			_engine.InvalidateBackingStatCache(rel);
 			fileNode = null!;
 			fileDescOut = desc;
 			normalizedName = null!;
@@ -440,6 +470,7 @@ public sealed class HcxFileSystem : FileSystemBase
 	{
 		FileDesc desc = (FileDesc)fileDescObj;
 		SetBasicInfoInternal(desc, fileAttributes, creationTime, lastAccessTime, lastWriteTime);
+		_engine.InvalidateBackingStatCache(desc.RelativePath);
 		return GetFileInfoInternal(desc, out fileInfo);
 	}
 
@@ -463,7 +494,11 @@ public sealed class HcxFileSystem : FileSystemBase
 			{
 				_engine.FlushFile(desc.RelativePath, stream);
 				stream.SetLength((long)newSize);
-				_engine.TruncateFile(desc.RelativePath, (long)newSize);
+				_engine.TruncateFile(desc.RelativePath, (long)newSize, stream);
+			}
+			else
+			{
+				_engine.InvalidateBackingStatCache(desc.RelativePath);
 			}
 		}
 		return GetFileInfoInternal(desc, out fileInfo);
@@ -530,6 +565,11 @@ public sealed class HcxFileSystem : FileSystemBase
 	public override int GetSecurity(object fileNode, object fileDescObj, ref byte[] securityDescriptor)
 	{
 		FileDesc desc = (FileDesc)fileDescObj;
+		if (TryGetFileSecurityFast(desc.FullPath, out byte[]? fastSd) && fastSd != null)
+		{
+			securityDescriptor = fastSd;
+			return STATUS_SUCCESS;
+		}
 		if (desc.Stream != null)
 		{
 			securityDescriptor = new System.IO.FileInfo(desc.FullPath).GetAccessControl().GetSecurityDescriptorBinaryForm();
@@ -587,32 +627,32 @@ public sealed class HcxFileSystem : FileSystemBase
 			string searchPattern = pattern != null
 				? pattern.Replace('<', '*').Replace('>', '?').Replace('"', '.')
 				: "*";
-			SortedList list = new SortedList(EntryComparer);
-			if (desc.DirInfo.Parent != null)
+			List<DirEntry> list = new List<DirEntry>(32);
+			if (!string.IsNullOrEmpty(desc.RelativePath) && desc.DirInfo.Parent != null)
 			{
-				list.Add(".", desc.DirInfo);
-				list.Add("..", desc.DirInfo.Parent);
+				list.Add(new DirEntry(".", desc.DirInfo));
+				list.Add(new DirEntry("..", desc.DirInfo.Parent));
 			}
 			foreach (FileSystemInfo fsi in desc.DirInfo.EnumerateFileSystemInfos(searchPattern))
 			{
 				if (!fsi.Name.StartsWith(".hcx_bench_", StringComparison.OrdinalIgnoreCase) &&
 				    !string.Equals(fsi.Name, ".hcx", StringComparison.OrdinalIgnoreCase))
 				{
-					list.Add(fsi.Name, fsi);
+					list.Add(new DirEntry(fsi.Name, fsi));
 				}
 			}
-			desc.FileSystemInfos = new DictionaryEntry[list.Count];
-			list.CopyTo(desc.FileSystemInfos, 0);
+			list.Sort(DirEntryComparer.Instance);
+			desc.FileSystemInfos = list.ToArray();
 		}
 
-		DictionaryEntry[] entries = desc.FileSystemInfos ?? Array.Empty<DictionaryEntry>();
+		DirEntry[] entries = desc.FileSystemInfos ?? Array.Empty<DirEntry>();
 		int index;
 		if (context == null)
 		{
 			index = 0;
 			if (marker != null)
 			{
-				index = Array.BinarySearch(entries, new DictionaryEntry(marker, null), EntryComparer);
+				index = Array.BinarySearch(entries, new DirEntry(marker, null!), DirEntryComparer.Instance);
 				index = index >= 0 ? index + 1 : ~index;
 			}
 		}
@@ -624,16 +664,16 @@ public sealed class HcxFileSystem : FileSystemBase
 		if (index < entries.Length)
 		{
 			context = index + 1;
-			fileName = (string)entries[index].Key;
-			FileSystemInfo fsi = (FileSystemInfo)entries[index].Value!;
+			fileName = entries[index].Name;
+			FileSystemInfo fsi = entries[index].Info;
 			GetFileInfoFromFileSystemInfo(fsi, out fileInfo);
-			if (fsi is System.IO.FileInfo fi)
+			if (fsi is System.IO.FileInfo fi && _engine.HasAnyDirtyBlocksFast)
 			{
 				string rel = ToRelativePathFromFull(fi.FullName);
-				long effSize = _engine.GetEffectiveFileSize(rel);
-				if ((ulong)effSize > fileInfo.FileSize)
+				long dirtyMax = _engine.GetCachedDirtyMaxFileSize(rel);
+				if ((ulong)dirtyMax > fileInfo.FileSize)
 				{
-					fileInfo.FileSize = (ulong)effSize;
+					fileInfo.FileSize = (ulong)dirtyMax;
 					fileInfo.AllocationSize = (fileInfo.FileSize + AllocationUnit - 1) / AllocationUnit * AllocationUnit;
 				}
 			}
@@ -828,22 +868,21 @@ public sealed class HcxFileSystem : FileSystemBase
 			return _rootPath;
 		}
 
-		string combined = Path.GetFullPath(Path.Combine(_rootPath, rel));
-		string rootWithSep = _rootPath + "\\";
-		if (!string.Equals(combined, _rootPath, StringComparison.OrdinalIgnoreCase) &&
-		    !combined.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
+		string combined = Path.GetFullPath(Path.Combine(_rootWithSep, rel));
+		if (!string.Equals(combined.TrimEnd('\\'), _rootTrimmed, StringComparison.OrdinalIgnoreCase) &&
+		    !combined.StartsWith(_rootWithSep, StringComparison.OrdinalIgnoreCase))
 		{
 			ThrowIoExceptionWithWin32(5); // ERROR_ACCESS_DENIED (path traversal attempt)
 		}
 
 		// Protect internal HCX cache directories from self-referential virtual FS recursion.
-		string normalizedRel = combined.Length > rootWithSep.Length ? combined.Substring(rootWithSep.Length) : string.Empty;
+		string normalizedRel = combined.Length > _rootWithSep.Length ? combined.Substring(_rootWithSep.Length) : string.Empty;
 		if (IsInternalHcxRelativePath(normalizedRel))
 		{
 			ThrowIoExceptionWithWin32(5); // ERROR_ACCESS_DENIED
 		}
 
-		finalAttributes = EnsureNoEscapingReparsePoint(combined, rootWithSep);
+		finalAttributes = EnsureNoEscapingReparsePoint(combined, _rootWithSep);
 		return combined;
 	}
 
@@ -892,7 +931,7 @@ public sealed class HcxFileSystem : FileSystemBase
 					}
 
 					string resolvedFull = Path.GetFullPath(target!.FullName).TrimEnd('\\');
-					bool insideRoot = string.Equals(resolvedFull, _rootPath, StringComparison.OrdinalIgnoreCase) ||
+					bool insideRoot = string.Equals(resolvedFull, _rootTrimmed, StringComparison.OrdinalIgnoreCase) ||
 					                  resolvedFull.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase);
 					if (!insideRoot)
 					{
@@ -918,9 +957,9 @@ public sealed class HcxFileSystem : FileSystemBase
 
 	private string ToRelativePathFromFull(string fullPath)
 	{
-		if (fullPath.StartsWith(_rootPath, StringComparison.OrdinalIgnoreCase))
+		if (fullPath.StartsWith(_rootWithSep, StringComparison.OrdinalIgnoreCase))
 		{
-			return fullPath.Substring(_rootPath.Length).TrimStart('\\');
+			return fullPath.Substring(_rootWithSep.Length).TrimStart('\\');
 		}
 		return Path.GetFileName(fullPath);
 	}
@@ -976,6 +1015,33 @@ public sealed class HcxFileSystem : FileSystemBase
 
 	[DllImport("kernel32.dll", SetLastError = true)]
 	private static extern bool MoveFileExW([MarshalAs(UnmanagedType.LPWStr)] string lpExistingFileName, [MarshalAs(UnmanagedType.LPWStr)] string lpNewFileName, uint dwFlags);
+
+	private const uint SecurityInfoOwnerGroupDacl = 0x00000001u | 0x00000002u | 0x00000004u;
+
+	private static bool TryGetFileSecurityFast(string fullPath, out byte[]? securityDescriptor)
+	{
+		securityDescriptor = null;
+		GetFileSecurityW(fullPath, SecurityInfoOwnerGroupDacl, null, 0, out uint needed);
+		if (needed == 0 || needed > 65536)
+		{
+			return false;
+		}
+		byte[] buf = new byte[needed];
+		if (!GetFileSecurityW(fullPath, SecurityInfoOwnerGroupDacl, buf, needed, out _))
+		{
+			return false;
+		}
+		securityDescriptor = buf;
+		return true;
+	}
+
+	[DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+	private static extern bool GetFileSecurityW(
+		string lpFileName,
+		uint RequestedInformation,
+		byte[]? pSecurityDescriptor,
+		uint nLength,
+		out uint lpnLengthNeeded);
 
 	[DllImport("advapi32.dll", SetLastError = true)]
 	private static extern bool SetFileSecurityW([MarshalAs(UnmanagedType.LPWStr)] string fileName, int securityInformation, byte[] securityDescriptor);

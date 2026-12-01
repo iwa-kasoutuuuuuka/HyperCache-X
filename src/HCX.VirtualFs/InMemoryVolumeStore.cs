@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -52,6 +53,9 @@ public sealed class InMemoryNodeHandle
 public sealed class InMemoryVolumeStore
 {
 	public const int PageSize = 65536;
+	private const int PageShift = 16;
+	private const int PageMask = PageSize - 1;
+	private const int MaxPooledPages = 256; // 16 MB bounded page reuse pool
 	private const int AllocationUnit = 4096;
 	private const int ErrorDiskFullHResult = unchecked((int)0x80070070);
 
@@ -81,6 +85,8 @@ public sealed class InMemoryVolumeStore
 	private const int DataLockStripeCount = 64;
 	private readonly ReaderWriterLockSlim _lock = new ReaderWriterLockSlim(LockRecursionPolicy.NoRecursion);
 	private readonly ReaderWriterLockSlim[] _dataLockStripes = new ReaderWriterLockSlim[DataLockStripeCount];
+	private readonly ConcurrentBag<byte[]> _pagePool = new ConcurrentBag<byte[]>();
+	private int _pooledPageCount;
 	private readonly long _maxPages;
 	private readonly byte[] _defaultFileSd;
 	private readonly byte[] _defaultDirSd;
@@ -112,6 +118,42 @@ public sealed class InMemoryVolumeStore
 	}
 
 	private ReaderWriterLockSlim GetDataLock(Node node) => _dataLockStripes[(int)(node.Id & (DataLockStripeCount - 1))];
+
+	private byte[] RentZeroedPage()
+	{
+		if (_pagePool.TryTake(out byte[]? reused))
+		{
+			Interlocked.Decrement(ref _pooledPageCount);
+			return reused;
+		}
+		return new byte[PageSize];
+	}
+
+	private void ReturnPageToPool(byte[] page)
+	{
+		if (page.Length != PageSize)
+		{
+			return;
+		}
+		if (Interlocked.Increment(ref _pooledPageCount) <= MaxPooledPages)
+		{
+			Array.Clear(page, 0, PageSize);
+			_pagePool.Add(page);
+		}
+		else
+		{
+			Interlocked.Decrement(ref _pooledPageCount);
+		}
+	}
+
+	private void ReturnAndClearNodePagesLocked(List<byte[]> pages)
+	{
+		for (int i = 0; i < pages.Count; i++)
+		{
+			ReturnPageToPool(pages[i]);
+		}
+		pages.Clear();
+	}
 
 	private bool IsNodeLive(Node node) => !node.Deleted && node.Generation == Volatile.Read(ref _generation);
 
@@ -287,11 +329,11 @@ public sealed class InMemoryVolumeStore
 				{
 					throw new IOException("RAM disk capacity exceeded.", ErrorDiskFullHResult);
 				}
-				long neededPages = (long)((allocationSize + PageSize - 1) / PageSize);
+				long neededPages = (long)((allocationSize + PageSize - 1) >> PageShift);
 				ReservePagesAtomic(neededPages);
 				while (node.Pages.Count < neededPages)
 				{
-					node.Pages.Add(new byte[PageSize]);
+					node.Pages.Add(RentZeroedPage());
 				}
 			}
 
@@ -373,8 +415,8 @@ public sealed class InMemoryVolumeStore
 			while (copied < toRead)
 			{
 				long pos = (long)offset + copied;
-				int pageIndex = (int)(pos / PageSize);
-				int pageOffset = (int)(pos % PageSize);
+				int pageIndex = (int)(pos >> PageShift);
+				int pageOffset = (int)(pos & PageMask);
 				int chunk = Math.Min(toRead - copied, PageSize - pageOffset);
 
 				if (pageIndex < node.Pages.Count)
@@ -474,14 +516,14 @@ public sealed class InMemoryVolumeStore
 			{
 				throw new IOException("RAM disk capacity exceeded.", ErrorDiskFullHResult);
 			}
-			long requiredPages = (newEnd + PageSize - 1) / PageSize;
+			long requiredPages = (newEnd + PageMask) >> PageShift;
 			if (requiredPages > node.Pages.Count)
 			{
 				long delta = requiredPages - node.Pages.Count;
 				ReservePagesAtomic(delta);
 				while (node.Pages.Count < requiredPages)
 				{
-					node.Pages.Add(new byte[PageSize]);
+					node.Pages.Add(RentZeroedPage());
 				}
 			}
 
@@ -489,8 +531,8 @@ public sealed class InMemoryVolumeStore
 			while (written < length)
 			{
 				long pos = writeOffset + written;
-				int pageIndex = (int)(pos / PageSize);
-				int pageOffset = (int)(pos % PageSize);
+				int pageIndex = (int)(pos >> PageShift);
+				int pageOffset = (int)(pos & PageMask);
 				int chunk = Math.Min(length - written, PageSize - pageOffset);
 
 				source.Slice(written, chunk).CopyTo(node.Pages[pageIndex].AsSpan(pageOffset, chunk));
@@ -697,7 +739,7 @@ public sealed class InMemoryVolumeStore
 				{
 					target.Deleted = true;
 					ReleasePagesAtomic(target.Pages.Count);
-					target.Pages.Clear();
+					ReturnAndClearNodePagesLocked(target.Pages);
 					target.FileSize = 0;
 				}
 				finally
@@ -762,7 +804,7 @@ public sealed class InMemoryVolumeStore
 						{
 							existingTarget.Deleted = true;
 							ReleasePagesAtomic(existingTarget.Pages.Count);
-							existingTarget.Pages.Clear();
+							ReturnAndClearNodePagesLocked(existingTarget.Pages);
 							existingTarget.FileSize = 0;
 						}
 						finally
@@ -892,6 +934,8 @@ public sealed class InMemoryVolumeStore
 			Volatile.Write(ref _allocatedPages, 0);
 			_fileCount = 0;
 			_dirCount = 0;
+			_pagePool.Clear();
+			Volatile.Write(ref _pooledPageCount, 0);
 		}
 		finally
 		{
@@ -1137,19 +1181,24 @@ public sealed class InMemoryVolumeStore
 
 	private void ResizeNodePagesLocked(Node node, long targetBytes)
 	{
-		long targetPages = targetBytes <= 0 ? 0 : (targetBytes + PageSize - 1) / PageSize;
+		long targetPages = targetBytes <= 0 ? 0 : (targetBytes + PageMask) >> PageShift;
 		if (targetPages > node.Pages.Count)
 		{
 			ReservePagesAtomic(targetPages - node.Pages.Count);
 			while (node.Pages.Count < targetPages)
 			{
-				node.Pages.Add(new byte[PageSize]);
+				node.Pages.Add(RentZeroedPage());
 			}
 		}
 		else if (targetPages < node.Pages.Count)
 		{
-			int toRemove = node.Pages.Count - (int)targetPages;
-			node.Pages.RemoveRange((int)targetPages, toRemove);
+			int startIdx = (int)targetPages;
+			int toRemove = node.Pages.Count - startIdx;
+			for (int i = startIdx; i < node.Pages.Count; i++)
+			{
+				ReturnPageToPool(node.Pages[i]);
+			}
+			node.Pages.RemoveRange(startIdx, toRemove);
 			ReleasePagesAtomic(toRemove);
 		}
 	}
@@ -1160,8 +1209,8 @@ public sealed class InMemoryVolumeStore
 		{
 			return;
 		}
-		int lastPageIndex = (int)((newSize - 1) / PageSize);
-		int usedInLastPage = (int)(newSize - (long)lastPageIndex * PageSize);
+		int lastPageIndex = (int)((newSize - 1) >> PageShift);
+		int usedInLastPage = (int)(newSize - ((long)lastPageIndex << PageShift));
 		if (lastPageIndex < node.Pages.Count && usedInLastPage < PageSize)
 		{
 			Array.Clear(node.Pages[lastPageIndex], usedInLastPage, PageSize - usedInLastPage);
@@ -1176,18 +1225,43 @@ public sealed class InMemoryVolumeStore
 
 	private (Node? Node, Node? Parent) ResolveNodeWithParentLocked(string path)
 	{
-		string trimmed = (path ?? string.Empty).Replace('/', '\\').Trim('\\');
-		if (trimmed.Length == 0)
+		if (string.IsNullOrEmpty(path))
 		{
 			return (_root, null);
 		}
 
-		string[] parts = trimmed.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+		ReadOnlySpan<char> span = path.AsSpan().Trim('\\').Trim('/');
+		if (span.IsEmpty)
+		{
+			return (_root, null);
+		}
+
 		Node current = _root;
 		Node? parent = null;
-		foreach (string part in parts)
+		int i = 0;
+		while (i < span.Length)
 		{
-			if (!current.IsDirectory || current.Children == null || !current.Children.TryGetValue(part, out Node? next))
+			while (i < span.Length && (span[i] == '\\' || span[i] == '/'))
+			{
+				i++;
+			}
+			int start = i;
+			while (i < span.Length && span[i] != '\\' && span[i] != '/')
+			{
+				i++;
+			}
+			if (i == start)
+			{
+				break;
+			}
+
+			ReadOnlySpan<char> part = span.Slice(start, i - start);
+			if (!current.IsDirectory || current.Children == null)
+			{
+				return (null, null);
+			}
+			var lookup = current.Children.GetAlternateLookup<ReadOnlySpan<char>>();
+			if (!lookup.TryGetValue(part, out Node? next))
 			{
 				return (null, null);
 			}
@@ -1199,19 +1273,75 @@ public sealed class InMemoryVolumeStore
 
 	private (Node? Parent, string Name) ResolveParentLocked(string path)
 	{
-		string trimmed = (path ?? string.Empty).Replace('/', '\\').Trim('\\');
-		if (trimmed.Length == 0)
+		if (string.IsNullOrEmpty(path))
 		{
 			return (null, string.Empty);
 		}
-		int lastSep = trimmed.LastIndexOf('\\');
+
+		ReadOnlySpan<char> span = path.AsSpan().Trim('\\').Trim('/');
+		if (span.IsEmpty)
+		{
+			return (null, string.Empty);
+		}
+
+		int lastSep = -1;
+		for (int idx = span.Length - 1; idx >= 0; idx--)
+		{
+			if (span[idx] == '\\' || span[idx] == '/')
+			{
+				lastSep = idx;
+				break;
+			}
+		}
+
 		if (lastSep < 0)
 		{
-			return (_root, trimmed);
+			return (_root, span.ToString());
 		}
-		string parentPath = trimmed.Substring(0, lastSep);
-		string name = trimmed.Substring(lastSep + 1);
-		return (ResolveNodeLocked(parentPath), name);
+
+		ReadOnlySpan<char> parentSpan = span.Slice(0, lastSep);
+		string name = span.Slice(lastSep + 1).ToString();
+		Node? parent = ResolveSpanLocked(parentSpan);
+		return (parent, name);
+	}
+
+	private Node? ResolveSpanLocked(ReadOnlySpan<char> span)
+	{
+		span = span.Trim('\\').Trim('/');
+		if (span.IsEmpty)
+		{
+			return _root;
+		}
+
+		Node current = _root;
+		int i = 0;
+		while (i < span.Length)
+		{
+			while (i < span.Length && (span[i] == '\\' || span[i] == '/'))
+			{
+				i++;
+			}
+			int start = i;
+			while (i < span.Length && span[i] != '\\' && span[i] != '/')
+			{
+				i++;
+			}
+			if (i == start)
+			{
+				break;
+			}
+			if (!current.IsDirectory || current.Children == null)
+			{
+				return null;
+			}
+			var lookup = current.Children.GetAlternateLookup<ReadOnlySpan<char>>();
+			if (!lookup.TryGetValue(span.Slice(start, i - start), out Node? next))
+			{
+				return null;
+			}
+			current = next;
+		}
+		return current;
 	}
 
 	private static InMemoryFileInfo ToFileInfo(Node n)

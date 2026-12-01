@@ -58,13 +58,29 @@ public sealed class CacheOptions
 
 	public string? InstanceId { get; set; }
 
+	public static string NormalizeDirectoryPath(string path)
+	{
+		string trimmed = path.Trim();
+		if (trimmed.Length == 2 && char.IsAsciiLetter(trimmed[0]) && trimmed[1] == ':')
+		{
+			return char.ToUpperInvariant(trimmed[0]) + @":\";
+		}
+		string full = Path.GetFullPath(trimmed);
+		string? root = Path.GetPathRoot(full);
+		if (!string.IsNullOrEmpty(root) && string.Equals(full.TrimEnd('\\'), root.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+		{
+			return root.EndsWith('\\') ? root : root + "\\";
+		}
+		return full.TrimEnd('\\');
+	}
+
 	public string ResolveInstanceId()
 	{
 		if (!string.IsNullOrWhiteSpace(InstanceId))
 		{
 			return SanitizeId(InstanceId);
 		}
-		string normalizedTarget = Path.GetFullPath(TargetRootPath).TrimEnd('\\').ToUpperInvariant();
+		string normalizedTarget = NormalizeDirectoryPath(TargetRootPath).TrimEnd('\\').ToUpperInvariant();
 		byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(normalizedTarget));
 		return Convert.ToHexString(hash, 0, 8).ToLowerInvariant();
 	}
@@ -75,7 +91,7 @@ public sealed class CacheOptions
 		{
 			throw new ArgumentException("TargetRootPath must not be empty.", nameof(TargetRootPath));
 		}
-		string fullTarget = Path.GetFullPath(TargetRootPath);
+		string fullTarget = NormalizeDirectoryPath(TargetRootPath);
 		if (!Directory.Exists(fullTarget))
 		{
 			throw new DirectoryNotFoundException($"Target root directory not found: {fullTarget}");

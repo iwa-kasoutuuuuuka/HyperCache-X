@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.IO.Pipes;
 using System.Security.AccessControl;
@@ -126,25 +127,47 @@ public sealed class HcxControlPipeServer : IDisposable
 	private static async Task<string?> ReadBoundedLineAsync(StreamReader reader, int maxChars, CancellationToken token)
 	{
 		StringBuilder sb = new StringBuilder(256);
-		char[] buf = new char[1];
-		while (sb.Length < maxChars)
+		char[] buf = ArrayPool<char>.Shared.Rent(1024);
+		try
 		{
-			int n = await reader.ReadAsync(buf.AsMemory(0, 1), token).ConfigureAwait(false);
-			if (n <= 0)
+			while (sb.Length <= maxChars)
 			{
-				return sb.Length > 0 ? sb.ToString() : null;
+				int toRead = Math.Min(buf.Length, maxChars + 1 - sb.Length);
+				int n = await reader.ReadAsync(buf.AsMemory(0, toRead), token).ConfigureAwait(false);
+				if (n <= 0)
+				{
+					return sb.Length > 0 ? sb.ToString() : null;
+				}
+				int nlIdx = Array.IndexOf(buf, '\n', 0, n);
+				if (nlIdx >= 0)
+				{
+					int copyLen = nlIdx;
+					if (copyLen > 0 && buf[copyLen - 1] == '\r')
+					{
+						copyLen--;
+					}
+					if (sb.Length + copyLen > maxChars)
+					{
+						break;
+					}
+					if (copyLen > 0)
+					{
+						sb.Append(buf, 0, copyLen);
+					}
+					if (sb.Length > 0 && sb[sb.Length - 1] == '\r')
+					{
+						sb.Length--;
+					}
+					return sb.ToString();
+				}
+				sb.Append(buf, 0, n);
 			}
-			char c = buf[0];
-			if (c == '\n')
-			{
-				return sb.ToString();
-			}
-			if (c != '\r')
-			{
-				sb.Append(c);
-			}
+			throw new InvalidOperationException($"IPC request exceeded maximum allowed length ({maxChars} chars).");
 		}
-		throw new InvalidOperationException($"IPC request exceeded maximum allowed length ({maxChars} chars).");
+		finally
+		{
+			ArrayPool<char>.Shared.Return(buf);
+		}
 	}
 
 	private static NamedPipeServerStream CreateUserScopedServerPipe(string pipeName)

@@ -11,6 +11,7 @@ public interface IL1CacheTier : IDisposable
 	int BlockSize { get; }
 	int MaxBlocks { get; }
 	bool IsEnabled { get; }
+	bool HasDirtyBlocks { get; }
 	string BackendDescription { get; }
 
 	bool TryReadSlice(

@@ -78,12 +78,26 @@ public sealed class AiAccessScorer
 	/// Fast-path sampling recorder for L1 RAM hits: avoids full ConcurrentDictionary + stripe locking on 75% of hits
 	/// since the block is already promoted to L1.
 	/// </summary>
+	public void RecordL1HitLightweight(BlockKey key, bool isDirty)
+	{
+		if ((Interlocked.Increment(ref _l1HitSampleCounter) & 3) != 0)
+		{
+			return;
+		}
+		RecordL1HitSampled(key, DateTime.UtcNow, isDirty);
+	}
+
 	public void RecordL1HitLightweight(BlockKey key, DateTime utcNow, bool isDirty)
 	{
 		if ((Interlocked.Increment(ref _l1HitSampleCounter) & 3) != 0)
 		{
 			return;
 		}
+		RecordL1HitSampled(key, utcNow, isDirty);
+	}
+
+	private void RecordL1HitSampled(BlockKey key, DateTime utcNow, bool isDirty)
+	{
 		StripeBucket stripe = GetStripe(key);
 		lock (stripe.Sync)
 		{

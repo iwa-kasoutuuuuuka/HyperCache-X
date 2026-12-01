@@ -68,6 +68,7 @@ public sealed class HybridCacheEngine : IDisposable
 	private readonly ReaderWriterLockSlim[] _fileLockStripes = new ReaderWriterLockSlim[FileLockStripeCount];
 	private readonly ConcurrentDictionary<string, CachedBackingStat> _statCache = new ConcurrentDictionary<string, CachedBackingStat>(StringComparer.OrdinalIgnoreCase);
 	private readonly ConcurrentDictionary<BlockKey, InFlightEvictionEntry> _inFlightEvictions = new ConcurrentDictionary<BlockKey, InFlightEvictionEntry>();
+	private readonly ConcurrentDictionary<string, int> _inFlightCountByFile = new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 	private readonly ConcurrentDictionary<BlockKey, RamBlockCopy> _inFlightCleanDemotions = new ConcurrentDictionary<BlockKey, RamBlockCopy>();
 	private readonly ConcurrentDictionary<string, FileStatCounter> _hotFileStats = new ConcurrentDictionary<string, FileStatCounter>(StringComparer.OrdinalIgnoreCase);
 	private readonly long _statTtlStopwatchTicks;
@@ -111,7 +112,7 @@ public sealed class HybridCacheEngine : IDisposable
 			_fileLockStripes[i] = new ReaderWriterLockSlim(LockRecursionPolicy.NoRecursion);
 		}
 
-		_targetRootFull = Path.GetFullPath(_options.TargetRootPath);
+		_targetRootFull = CacheOptions.NormalizeDirectoryPath(_options.TargetRootPath);
 		_targetRootWithSep = _targetRootFull.EndsWith('\\') ? _targetRootFull : _targetRootFull + "\\";
 		_targetRootTrimmed = _targetRootFull.TrimEnd('\\');
 		_instanceId = _options.ResolveInstanceId();
@@ -238,7 +239,7 @@ public sealed class HybridCacheEngine : IDisposable
 
 			int toRead = (int)Math.Min(destination.Length, effectiveSize - offset);
 			int bytesReadTotal = 0;
-			DateTime nowUtc = DateTime.UtcNow;
+			DateTime? nowUtc = null;
 
 			while (bytesReadTotal < toRead)
 			{
@@ -257,7 +258,7 @@ public sealed class HybridCacheEngine : IDisposable
 					}
 					Interlocked.Increment(ref _ramHits);
 					localHits++;
-					_scorer.RecordL1HitLightweight(key, nowUtc, ramDirty);
+					_scorer.RecordL1HitLightweight(key, ramDirty);
 					bytesReadTotal += chunk;
 					continue;
 				}
@@ -265,6 +266,8 @@ public sealed class HybridCacheEngine : IDisposable
 				{
 					_scorer.UpdateTierState(key, CacheTier.None, false);
 				}
+
+				DateTime resolvedNowUtc = nowUtc ?? (nowUtc = DateTime.UtcNow).Value;
 
 				if (!_inFlightCleanDemotions.IsEmpty &&
 				    _inFlightCleanDemotions.TryGetValue(key, out RamBlockCopy? cleanDemote) &&
@@ -283,7 +286,7 @@ public sealed class HybridCacheEngine : IDisposable
 					}
 					Interlocked.Increment(ref _ssdHits);
 					localHits++;
-					_scorer.RecordAccess(key, isWrite: false, nowUtc, CacheTier.SsdL2, updateDirty: false);
+					_scorer.RecordAccess(key, isWrite: false, resolvedNowUtc, CacheTier.SsdL2, updateDirty: false);
 					bytesReadTotal += chunk;
 					continue;
 				}
@@ -302,12 +305,12 @@ public sealed class HybridCacheEngine : IDisposable
 					}
 					Interlocked.Increment(ref _ramHits);
 					localHits++;
-					_scorer.RecordAccess(key, isWrite: false, nowUtc, CacheTier.SsdL2, updateDirty: true);
+					_scorer.RecordAccess(key, isWrite: false, resolvedNowUtc, CacheTier.SsdL2, updateDirty: true);
 					bytesReadTotal += chunk;
 					continue;
 				}
 
-				ScoreDecision decision = _scorer.RecordAccess(key, isWrite: false, nowUtc);
+				ScoreDecision decision = _scorer.RecordAccess(key, isWrite: false, resolvedNowUtc);
 				rentedBlockBuf ??= ArrayPool<byte>.Shared.Rent(_blockSize);
 				Array.Clear(rentedBlockBuf, 0, _blockSize);
 
@@ -350,7 +353,7 @@ public sealed class HybridCacheEngine : IDisposable
 					}
 					Interlocked.Increment(ref _ramHits);
 					localHits++;
-					_scorer.RecordAccess(key, isWrite: false, nowUtc, CacheTier.SsdL2, updateDirty: true);
+					_scorer.RecordAccess(key, isWrite: false, resolvedNowUtc, CacheTier.SsdL2, updateDirty: true);
 					bytesReadTotal += chunk;
 					continue;
 				}
@@ -555,7 +558,7 @@ public sealed class HybridCacheEngine : IDisposable
 				bool gotBaseData = false;
 				if (isPartial)
 				{
-					if (!_inFlightEvictions.IsEmpty && _inFlightEvictions.TryRemove(key, out InFlightEvictionEntry? staleInflight))
+					if (!_inFlightEvictions.IsEmpty && TryRemoveInFlightEviction(key, out InFlightEvictionEntry? staleInflight) && staleInflight != null)
 					{
 						Buffer.BlockCopy(staleInflight.Data, 0, rentedWorkBuf, 0, Math.Min(_blockSize, staleInflight.Data.Length));
 						existingValidLen = staleInflight.ValidLength;
@@ -569,13 +572,13 @@ public sealed class HybridCacheEngine : IDisposable
 						_ssd.Remove(key);
 						if (!_inFlightEvictions.IsEmpty)
 						{
-							_inFlightEvictions.TryRemove(key, out _);
+							TryRemoveInFlightEviction(key, out _);
 						}
 					}
 					else
 					{
 						_ssd.Remove(key);
-						if (!_inFlightEvictions.IsEmpty && _inFlightEvictions.TryRemove(key, out InFlightEvictionEntry? lateInflight))
+						if (!_inFlightEvictions.IsEmpty && TryRemoveInFlightEviction(key, out InFlightEvictionEntry? lateInflight) && lateInflight != null)
 						{
 							Buffer.BlockCopy(lateInflight.Data, 0, rentedWorkBuf, 0, Math.Min(_blockSize, lateInflight.Data.Length));
 							existingValidLen = lateInflight.ValidLength;
@@ -606,7 +609,7 @@ public sealed class HybridCacheEngine : IDisposable
 					_ssd.Remove(key);
 					if (!_inFlightEvictions.IsEmpty)
 					{
-						_inFlightEvictions.TryRemove(key, out _);
+						TryRemoveInFlightEviction(key, out _);
 					}
 					if (!_inFlightCleanDemotions.IsEmpty)
 					{
@@ -649,6 +652,18 @@ public sealed class HybridCacheEngine : IDisposable
 			fileLock.ExitWriteLock();
 			DrainDeferredEvictions(deferredFlushes);
 		}
+	}
+
+	public bool HasAnyDirtyBlocksFast => !_inFlightEvictions.IsEmpty || _ram.HasDirtyBlocks || _ssd.HasDirtyBlocks;
+
+	public long GetCachedDirtyMaxFileSize(string relativePath)
+	{
+		if (!HasAnyDirtyBlocksFast)
+		{
+			return 0L;
+		}
+		string rel = BlockKey.NormalizeRelativePath(relativePath);
+		return Math.Max(_ram.GetTrackedMaxFileSize(rel), Math.Max(_ssd.GetTrackedMaxFileSize(rel), GetInFlightMaxFileSize(rel)));
 	}
 
 	public long GetEffectiveFileSize(string relativePath, FileStream? openBackingStream = null)
@@ -746,13 +761,13 @@ public sealed class HybridCacheEngine : IDisposable
 			_ssd.RemoveByFile(rel);
 			_scorer.RemoveByFile(rel);
 			_statCache.TryRemove(rel, out _);
-			if (!_inFlightEvictions.IsEmpty)
+			if (HasInFlightForFile(rel))
 			{
 				foreach (BlockKey k in _inFlightEvictions.Keys)
 				{
 					if (string.Equals(k.RelativePath, rel, StringComparison.OrdinalIgnoreCase))
 					{
-						_inFlightEvictions.TryRemove(k, out _);
+						TryRemoveInFlightEviction(k, out _);
 					}
 				}
 			}
@@ -773,7 +788,7 @@ public sealed class HybridCacheEngine : IDisposable
 		}
 	}
 
-	public void TruncateFile(string relativePath, long newSize)
+	public void TruncateFile(string relativePath, long newSize, FileStream? openBackingStream = null)
 	{
 		string rel = BlockKey.NormalizeRelativePath(relativePath);
 		int pathHash = StringComparer.OrdinalIgnoreCase.GetHashCode(rel);
@@ -794,9 +809,9 @@ public sealed class HybridCacheEngine : IDisposable
 					}
 				}
 			}
-			if (!_inFlightEvictions.IsEmpty)
+			if (HasInFlightForFile(rel))
 			{
-				long lastValidBlock = newSize <= 0 ? -1 : (newSize - 1) / _blockSize;
+				long lastValidBlock = newSize <= 0 ? -1 : (newSize - 1) >> _blockShift;
 				foreach (KeyValuePair<BlockKey, InFlightEvictionEntry> kv in _inFlightEvictions)
 				{
 					if (!string.Equals(kv.Key.RelativePath, rel, StringComparison.OrdinalIgnoreCase))
@@ -805,11 +820,11 @@ public sealed class HybridCacheEngine : IDisposable
 					}
 					if (kv.Key.BlockIndex > lastValidBlock)
 					{
-						_inFlightEvictions.TryRemove(kv.Key, out _);
+						TryRemoveInFlightEviction(kv.Key, out _);
 					}
 					else if (kv.Key.BlockIndex == lastValidBlock)
 					{
-						int newValidLen = (int)(newSize - lastValidBlock * _blockSize);
+						int newValidLen = (int)(newSize - (lastValidBlock << _blockShift));
 						if (newValidLen < kv.Value.ValidLength)
 						{
 							kv.Value.ValidLength = newValidLen;
@@ -817,7 +832,7 @@ public sealed class HybridCacheEngine : IDisposable
 					}
 				}
 			}
-			(bool _, long backingSize, long backingTicks) = RefreshBackingInfoLocked(rel, fullPath, null);
+			(bool _, long backingSize, long backingTicks) = RefreshBackingInfoLocked(rel, fullPath, openBackingStream);
 			_ram.UpdateBackingMetadataForFile(rel, backingSize, backingTicks);
 			_ssd.UpdateBackingMetadataForFile(rel, backingSize, backingTicks);
 		}
@@ -1217,6 +1232,7 @@ public sealed class HybridCacheEngine : IDisposable
 		PersistMetadata(cleanShutdown: true);
 		_ram.Clear();
 		_inFlightEvictions.Clear();
+		_inFlightCountByFile.Clear();
 		_inFlightCleanDemotions.Clear();
 		_cts?.Dispose();
 		_cts = null;
@@ -1239,6 +1255,7 @@ public sealed class HybridCacheEngine : IDisposable
 		}
 		_statCache.Clear();
 		_inFlightEvictions.Clear();
+		_inFlightCountByFile.Clear();
 		_inFlightCleanDemotions.Clear();
 	}
 
@@ -1335,7 +1352,7 @@ public sealed class HybridCacheEngine : IDisposable
 	private int FlushFileLocked(string rel, string fullPath, FileStream? openBackingStream)
 	{
 		List<(BlockKey Key, InFlightEvictionEntry Entry)>? inflightForFile = null;
-		if (!_inFlightEvictions.IsEmpty)
+		if (HasInFlightForFile(rel))
 		{
 			foreach (KeyValuePair<BlockKey, InFlightEvictionEntry> kv in _inFlightEvictions)
 			{
@@ -1396,7 +1413,7 @@ public sealed class HybridCacheEngine : IDisposable
 		{
 			foreach ((BlockKey k, InFlightEvictionEntry entry) in inflightForFile)
 			{
-				_inFlightEvictions.TryRemove(new KeyValuePair<BlockKey, InFlightEvictionEntry>(k, entry));
+				TryRemoveInFlightEvictionExact(k, entry);
 			}
 		}
 
@@ -1417,6 +1434,10 @@ public sealed class HybridCacheEngine : IDisposable
 
 	private void FlushInFlightForFileLocked(string rel, string fullPath, FileStream? openBackingStream)
 	{
+		if (!HasInFlightForFile(rel))
+		{
+			return;
+		}
 		List<(BlockKey Key, InFlightEvictionEntry Entry)>? items = null;
 		foreach (KeyValuePair<BlockKey, InFlightEvictionEntry> kv in _inFlightEvictions)
 		{
@@ -1439,7 +1460,7 @@ public sealed class HybridCacheEngine : IDisposable
 		CoalescedWritePendingToBacking(fullPath, openBackingStream, pending);
 		foreach ((BlockKey k, InFlightEvictionEntry entry) in items)
 		{
-			_inFlightEvictions.TryRemove(new KeyValuePair<BlockKey, InFlightEvictionEntry>(k, entry));
+			TryRemoveInFlightEvictionExact(k, entry);
 			_scorer.UpdateTierState(k, CacheTier.None, isDirty: false);
 		}
 	}
@@ -1536,7 +1557,7 @@ public sealed class HybridCacheEngine : IDisposable
 					TrySsdDemote = _ssd.IsEnabled
 				};
 				stagedKey = evKey;
-				_inFlightEvictions[evKey] = staged;
+				SetInFlightEviction(evKey, staged);
 			},
 			onEvictClean: _ssd.IsEnabled ? ev => _inFlightCleanDemotions[ev.Key] = ev : null);
 
@@ -1637,7 +1658,7 @@ public sealed class HybridCacheEngine : IDisposable
 						TrySsdDemote = false
 					};
 					stagedKey = evKey;
-					_inFlightEvictions[evKey] = staged;
+					SetInFlightEviction(evKey, staged);
 				});
 
 			if (evictedDirty != null && staged != null && stagedKey.Equals(evictedDirty.Key))
@@ -1713,7 +1734,7 @@ public sealed class HybridCacheEngine : IDisposable
 								entry.AiScore,
 								ref extraSsdEvictions))
 							{
-								_inFlightEvictions.TryRemove(new KeyValuePair<BlockKey, InFlightEvictionEntry>(evKey, entry));
+								TryRemoveInFlightEvictionExact(evKey, entry);
 								handled = true;
 							}
 						}
@@ -1722,7 +1743,7 @@ public sealed class HybridCacheEngine : IDisposable
 						{
 							string evFull = ResolveBackingPath(evKey.RelativePath);
 							WriteBackingRangeLocked(evFull, null, evKey.BlockIndex * _blockSize, entry.Data.AsSpan(0, entry.ValidLength));
-							_inFlightEvictions.TryRemove(new KeyValuePair<BlockKey, InFlightEvictionEntry>(evKey, entry));
+							TryRemoveInFlightEvictionExact(evKey, entry);
 
 							(_, long ns, long nt) = RefreshBackingInfoLocked(evKey.RelativePath, evFull, null);
 							_ram.UpdateBackingMetadataForFile(evKey.RelativePath, ns, nt);
@@ -1755,9 +1776,72 @@ public sealed class HybridCacheEngine : IDisposable
 		}
 	}
 
+	private bool HasInFlightForFile(string normalizedRelPath)
+	{
+		return !_inFlightEvictions.IsEmpty &&
+		       _inFlightCountByFile.TryGetValue(normalizedRelPath, out int count) &&
+		       count > 0;
+	}
+
+	private void SetInFlightEviction(BlockKey key, InFlightEvictionEntry entry)
+	{
+		_inFlightCountByFile.AddOrUpdate(key.RelativePath, 1, static (_, c) => c + 1);
+		bool existed = true;
+		_inFlightEvictions.AddOrUpdate(
+			key,
+			_ =>
+			{
+				existed = false;
+				return entry;
+			},
+			(_, _) => entry);
+		if (existed)
+		{
+			DecrementInFlightFileCount(key.RelativePath);
+		}
+	}
+
+	private bool TryRemoveInFlightEviction(BlockKey key, out InFlightEvictionEntry? removed)
+	{
+		if (_inFlightEvictions.TryRemove(key, out removed))
+		{
+			DecrementInFlightFileCount(key.RelativePath);
+			return true;
+		}
+		return false;
+	}
+
+	private bool TryRemoveInFlightEvictionExact(BlockKey key, InFlightEvictionEntry expected)
+	{
+		if (_inFlightEvictions.TryRemove(new KeyValuePair<BlockKey, InFlightEvictionEntry>(key, expected)))
+		{
+			DecrementInFlightFileCount(key.RelativePath);
+			return true;
+		}
+		return false;
+	}
+
+	private void DecrementInFlightFileCount(string rel)
+	{
+		while (_inFlightCountByFile.TryGetValue(rel, out int cur))
+		{
+			if (cur <= 1)
+			{
+				if (_inFlightCountByFile.TryRemove(new KeyValuePair<string, int>(rel, cur)))
+				{
+					break;
+				}
+			}
+			else if (_inFlightCountByFile.TryUpdate(rel, cur - 1, cur))
+			{
+				break;
+			}
+		}
+	}
+
 	private long GetInFlightMaxFileSize(string normalizedRelPath)
 	{
-		if (_inFlightEvictions.IsEmpty)
+		if (!HasInFlightForFile(normalizedRelPath))
 		{
 			return 0L;
 		}
@@ -1766,7 +1850,7 @@ public sealed class HybridCacheEngine : IDisposable
 		{
 			if (string.Equals(kv.Key.RelativePath, normalizedRelPath, StringComparison.OrdinalIgnoreCase))
 			{
-				long end = kv.Key.BlockIndex * _blockSize + kv.Value.ValidLength;
+				long end = (kv.Key.BlockIndex << _blockShift) + kv.Value.ValidLength;
 				if (end > maxEnd)
 				{
 					maxEnd = end;
@@ -1799,9 +1883,9 @@ public sealed class HybridCacheEngine : IDisposable
 				{
 					nextPath = newPrefix + kv.Key.RelativePath.Substring(oldPrefix.Length);
 				}
-				if (nextPath != null && _inFlightEvictions.TryRemove(kv.Key, out InFlightEvictionEntry? removed))
+				if (nextPath != null && TryRemoveInFlightEviction(kv.Key, out InFlightEvictionEntry? removed) && removed != null)
 				{
-					_inFlightEvictions[new BlockKey(nextPath, kv.Key.BlockIndex)] = removed;
+					SetInFlightEviction(new BlockKey(nextPath, kv.Key.BlockIndex), removed);
 				}
 			}
 		}
@@ -1990,8 +2074,10 @@ public sealed class HybridCacheEngine : IDisposable
 
 	private string ResolveBackingPath(string normalizedRelativePath)
 	{
-		string combined = Path.GetFullPath(Path.Combine(_targetRootFull, normalizedRelativePath));
-		if (!string.Equals(combined, _targetRootTrimmed, StringComparison.OrdinalIgnoreCase) &&
+		string combined = string.IsNullOrEmpty(normalizedRelativePath)
+			? _targetRootFull
+			: Path.GetFullPath(Path.Combine(_targetRootWithSep, normalizedRelativePath));
+		if (!string.Equals(combined.TrimEnd('\\'), _targetRootTrimmed, StringComparison.OrdinalIgnoreCase) &&
 		    !combined.StartsWith(_targetRootWithSep, StringComparison.OrdinalIgnoreCase))
 		{
 			throw new UnauthorizedAccessException($"Path escapes target root: {normalizedRelativePath}");
@@ -2054,12 +2140,7 @@ public sealed class HybridCacheEngine : IDisposable
 		}
 	}
 
-	private bool HasAnyDirtyBlocks()
-	{
-		if (!_inFlightEvictions.IsEmpty) return true;
-		if (_ram.GetCounts().DirtyBlocks > 0) return true;
-		return _ssd.GetCounts().DirtyBlocks > 0;
-	}
+	private bool HasAnyDirtyBlocks() => HasAnyDirtyBlocksFast;
 
 	private async Task AutoSaveLoopAsync(CancellationToken token)
 	{

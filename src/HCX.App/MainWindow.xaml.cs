@@ -1367,14 +1367,17 @@ public partial class MainWindow : Window
 		if (dlg.ShowDialog() != System.Windows.Forms.DialogResult.OK) return;
 
 		string selected = Path.GetFullPath(dlg.SelectedPath);
-		string root = target.Engine.TargetRootPath.TrimEnd('\\');
-		if (!selected.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+		string rootNorm = CacheOptions.NormalizeDirectoryPath(target.Engine.TargetRootPath);
+		string rootWithSep = rootNorm.EndsWith('\\') ? rootNorm : rootNorm + "\\";
+		string rootTrimmed = rootNorm.TrimEnd('\\');
+		if (!string.Equals(selected.TrimEnd('\\'), rootTrimmed, StringComparison.OrdinalIgnoreCase) &&
+		    !selected.StartsWith(rootWithSep, StringComparison.OrdinalIgnoreCase))
 		{
-			System.Windows.MessageBox.Show($"選択フォルダは加速ターゲット ({root}) 配下である必要があります。", "事前ウォームアップ", MessageBoxButton.OK, MessageBoxImage.Warning);
+			System.Windows.MessageBox.Show($"選択フォルダは加速ターゲット ({rootNorm}) 配下である必要があります。", "事前ウォームアップ", MessageBoxButton.OK, MessageBoxImage.Warning);
 			return;
 		}
 
-		string rel = selected.Length <= root.Length ? string.Empty : selected.Substring(root.Length).TrimStart('\\');
+		string rel = selected.Length <= rootWithSep.Length ? string.Empty : selected.Substring(rootWithSep.Length).TrimStart('\\');
 		MessageBoxResult pinChoice = System.Windows.MessageBox.Show(
 			"ウォームアップしたファイルを L1 優先ピン留め（Pinning）しますか？",
 			"事前ウォームアップ",

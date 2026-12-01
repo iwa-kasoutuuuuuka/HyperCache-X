@@ -44,6 +44,18 @@ public sealed class MemoryFileSystem : FileSystemBase
 
 	public override int ExceptionHandler(Exception ex)
 	{
+		if (ex is UnauthorizedAccessException or System.Security.SecurityException)
+		{
+			return STATUS_ACCESS_DENIED;
+		}
+		if (ex is FileNotFoundException)
+		{
+			return STATUS_OBJECT_NAME_NOT_FOUND;
+		}
+		if (ex is DirectoryNotFoundException)
+		{
+			return STATUS_OBJECT_PATH_NOT_FOUND;
+		}
 		int hr = ex.HResult;
 		if ((hr & 0xFFFF0000) == unchecked((int)0x80070000))
 		{
@@ -317,9 +329,11 @@ public sealed class MemoryFileSystem : FileSystemBase
 		string newFileName,
 		bool replaceIfExists)
 	{
-		MemDesc desc = (MemDesc)fileDescObj;
 		_store.Rename(fileName, newFileName, replaceIfExists);
-		desc.Path = newFileName;
+		if (fileDescObj is MemDesc desc)
+		{
+			desc.Path = newFileName;
+		}
 		return STATUS_SUCCESS;
 	}
 

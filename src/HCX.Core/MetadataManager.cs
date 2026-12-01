@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
@@ -46,9 +48,11 @@ public sealed class MetadataManager
 		}
 
 		string tempPath = _metadataPath + ".tmp";
+		byte[] utf8Buf = ArrayPool<byte>.Shared.Rent(4096);
 		try
 		{
-			using MemoryStream payloadStream = new MemoryStream();
+			int initialCap = (int)Math.Min(64L * 1024 * 1024, 32L + (long)entries.Count * 96L);
+			using MemoryStream payloadStream = new MemoryStream(initialCap);
 			using (BinaryWriter pw = new BinaryWriter(payloadStream, Encoding.UTF8, leaveOpen: true))
 			{
 				pw.Write(MagicV2);
@@ -59,9 +63,15 @@ public sealed class MetadataManager
 
 				foreach (PersistedBlockEntry e in entries)
 				{
-					byte[] pathBytes = Encoding.UTF8.GetBytes(e.RelativePath);
-					pw.Write(pathBytes.Length);
-					pw.Write(pathBytes);
+					int maxBytes = Encoding.UTF8.GetMaxByteCount(e.RelativePath.Length);
+					if (maxBytes > utf8Buf.Length)
+					{
+						ArrayPool<byte>.Shared.Return(utf8Buf);
+						utf8Buf = ArrayPool<byte>.Shared.Rent(maxBytes);
+					}
+					int pathByteLen = Encoding.UTF8.GetBytes(e.RelativePath.AsSpan(), utf8Buf);
+					pw.Write(pathByteLen);
+					pw.Write(utf8Buf, 0, pathByteLen);
 					pw.Write(e.BlockIndex);
 					pw.Write(e.SlotIndex);
 					pw.Write(e.ValidLength);
@@ -74,13 +84,15 @@ public sealed class MetadataManager
 				}
 			}
 
-			byte[] payload = payloadStream.ToArray();
-			byte[] sha256 = SHA256.HashData(payload);
+			int payloadLen = (int)payloadStream.Length;
+			byte[] rawBuffer = payloadStream.GetBuffer();
+			Span<byte> sha256 = stackalloc byte[32];
+			SHA256.HashData(rawBuffer.AsSpan(0, payloadLen), sha256);
 
 			using (FileStream fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
 			{
-				fs.Write(payload, 0, payload.Length);
-				fs.Write(sha256, 0, sha256.Length);
+				fs.Write(rawBuffer, 0, payloadLen);
+				fs.Write(sha256);
 				fs.Flush(flushToDisk: true);
 			}
 
@@ -93,6 +105,10 @@ public sealed class MetadataManager
 				try { File.Delete(tempPath); } catch { }
 			}
 			throw;
+		}
+		finally
+		{
+			ArrayPool<byte>.Shared.Return(utf8Buf);
 		}
 	}
 
@@ -112,23 +128,22 @@ public sealed class MetadataManager
 		int payloadLength = allBytes.Length - 32;
 		ReadOnlySpan<byte> payload = allBytes.AsSpan(0, payloadLength);
 		ReadOnlySpan<byte> storedHash = allBytes.AsSpan(payloadLength, 32);
-		byte[] actualHash = SHA256.HashData(payload);
+		Span<byte> actualHash = stackalloc byte[32];
+		SHA256.HashData(payload, actualHash);
 		if (!storedHash.SequenceEqual(actualHash))
 		{
 			return (false, false, new List<PersistedBlockEntry>());
 		}
 
-		using MemoryStream ms = new MemoryStream(allBytes, 0, payloadLength, writable: false);
-		using BinaryReader br = new BinaryReader(ms, Encoding.UTF8);
-
-		uint magic = br.ReadUInt32();
-		uint version = br.ReadUInt32();
-		int blockSize = br.ReadInt32();
-		bool cleanShutdown = br.ReadByte() != 0;
-		int count = br.ReadInt32();
+		uint magic = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(0, 4));
+		uint version = BinaryPrimitives.ReadUInt32LittleEndian(payload.Slice(4, 4));
+		int blockSize = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(8, 4));
+		bool cleanShutdown = payload[12] != 0;
+		int count = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(13, 4));
 
 		const int minEntryBytes = 4 + 1 + 8 + 4 + 4 + 8 + 8 + 1 + 8 + 8; // 54 bytes
-		long remainingPayload = ms.Length - ms.Position;
+		int pos = 17;
+		int remainingPayload = payloadLength - pos;
 		if (magic != MagicV2 || version != FormatVersion || blockSize != expectedBlockSize ||
 		    count < 0 || count > 10_000_000 || (long)count * minEntryBytes > remainingPayload)
 		{
@@ -136,31 +151,52 @@ public sealed class MetadataManager
 		}
 
 		List<PersistedBlockEntry> entries = new List<PersistedBlockEntry>(count);
+		string? lastDecodedPath = null;
+		int lastPathOffset = -1;
+		int lastPathLen = -1;
+
 		for (int i = 0; i < count; i++)
 		{
-			if (ms.Length - ms.Position < minEntryBytes - 1)
+			if (payloadLength - pos < minEntryBytes - 1)
 			{
 				return (false, false, new List<PersistedBlockEntry>());
 			}
-			int pathLen = br.ReadInt32();
-			if (pathLen <= 0 || pathLen > 32768 || ms.Length - ms.Position < pathLen + 49)
+			int pathLen = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(pos, 4));
+			pos += 4;
+			if (pathLen <= 0 || pathLen > 32768 || payloadLength - pos < pathLen + 49)
 			{
 				return (false, false, new List<PersistedBlockEntry>());
 			}
-			byte[] pathBytes = br.ReadBytes(pathLen);
-			string relPath = Encoding.UTF8.GetString(pathBytes);
-			if (!IsSafeRelativePath(relPath))
+
+			ReadOnlySpan<byte> pathSpan = payload.Slice(pos, pathLen);
+			string relPath;
+			if (lastDecodedPath != null && pathLen == lastPathLen &&
+			    payload.Slice(lastPathOffset, lastPathLen).SequenceEqual(pathSpan))
 			{
-				return (false, false, new List<PersistedBlockEntry>());
+				relPath = lastDecodedPath;
 			}
-			long blockIndex = br.ReadInt64();
-			int slotIndex = br.ReadInt32();
-			int validLength = br.ReadInt32();
-			long backingSize = br.ReadInt64();
-			long backingTicks = br.ReadInt64();
-			byte flags = br.ReadByte();
-			double aiScore = br.ReadDouble();
-			long lastAccessTicks = br.ReadInt64();
+			else
+			{
+				relPath = Encoding.UTF8.GetString(pathSpan);
+				if (!IsSafeRelativePath(relPath))
+				{
+					return (false, false, new List<PersistedBlockEntry>());
+				}
+				lastDecodedPath = relPath;
+				lastPathOffset = pos;
+				lastPathLen = pathLen;
+			}
+			pos += pathLen;
+
+			long blockIndex = BinaryPrimitives.ReadInt64LittleEndian(payload.Slice(pos, 8));
+			int slotIndex = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(pos + 8, 4));
+			int validLength = BinaryPrimitives.ReadInt32LittleEndian(payload.Slice(pos + 12, 4));
+			long backingSize = BinaryPrimitives.ReadInt64LittleEndian(payload.Slice(pos + 16, 8));
+			long backingTicks = BinaryPrimitives.ReadInt64LittleEndian(payload.Slice(pos + 24, 8));
+			byte flags = payload[pos + 32];
+			double aiScore = BinaryPrimitives.ReadDoubleLittleEndian(payload.Slice(pos + 33, 8));
+			long lastAccessTicks = BinaryPrimitives.ReadInt64LittleEndian(payload.Slice(pos + 41, 8));
+			pos += 49;
 
 			entries.Add(new PersistedBlockEntry
 			{
@@ -186,10 +222,20 @@ public sealed class MetadataManager
 		{
 			return false;
 		}
-		string[] segments = relPath.Split(new[] { '\\', '/' }, StringSplitOptions.RemoveEmptyEntries);
-		foreach (string seg in segments)
+		ReadOnlySpan<char> span = relPath.AsSpan();
+		int i = 0;
+		while (i < span.Length)
 		{
-			if (seg == "..")
+			while (i < span.Length && (span[i] == '\\' || span[i] == '/'))
+			{
+				i++;
+			}
+			int start = i;
+			while (i < span.Length && span[i] != '\\' && span[i] != '/')
+			{
+				i++;
+			}
+			if (i - start == 2 && span[start] == '.' && span[start + 1] == '.')
 			{
 				return false;
 			}

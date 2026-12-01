@@ -655,4 +655,214 @@ public sealed class PerformanceOptimizationTests : IDisposable
 		Assert.Equal(patch.Length, tailRead);
 		Assert.True(tail.AsSpan().SequenceEqual(patch));
 	}
+
+	[Fact]
+	public void HcxFileSystem_CreateAfterMissingProbe_AndExtendSetFileSize_UpdateStatImmediately()
+	{
+		using HybridCacheEngine engine = new HybridCacheEngine(new CacheOptions
+		{
+			TargetRootPath = _targetDir,
+			SsdCacheDirectory = _ssdDir,
+			RamCacheSizeBytes = 4 * 65536,
+			SsdCacheSizeBytes = 4 * 65536,
+			WritePolicy = WritePolicy.WriteThrough,
+			BackingStatCacheTtl = TimeSpan.FromSeconds(30)
+		});
+		engine.Start();
+		HcxFileSystem fs = new HcxFileSystem(engine);
+
+		// 1. Probe non-existent file so Exists=false, Size=0 is cached in _statCache.
+		Assert.Equal(0L, engine.GetEffectiveFileSize(@"missing_then_created.bin"));
+
+		// 2. Create file via HcxFileSystem and extend via SetFileSize -> must invalidate stat cache immediately.
+		fs.Create(@"\missing_then_created.bin", 0, 0x40000000, (uint)FileAttributes.Archive, null!, 0, out object node, out object desc, out _, out _);
+		try
+		{
+			fs.SetFileSize(node, desc, 12345UL, setAllocationSize: false, out Fsp.Interop.FileInfo infoAfterExtend);
+			Assert.Equal(12345UL, infoAfterExtend.FileSize);
+			Assert.Equal(12345L, engine.GetEffectiveFileSize(@"missing_then_created.bin"));
+		}
+		finally
+		{
+			fs.Close(node, desc);
+		}
+	}
+
+	[Fact]
+	public void HcxFileSystem_FastSecurityAndDirectoryListing_ReflectWriteBackDirtySize()
+	{
+		File.WriteAllBytes(Path.Combine(_targetDir, "alpha.bin"), new byte[100]);
+		File.WriteAllBytes(Path.Combine(_targetDir, "beta.bin"), new byte[200]);
+
+		using HybridCacheEngine engine = new HybridCacheEngine(new CacheOptions
+		{
+			TargetRootPath = _targetDir,
+			SsdCacheDirectory = _ssdDir,
+			RamCacheSizeBytes = 4 * 65536,
+			SsdCacheSizeBytes = 4 * 65536,
+			WritePolicy = WritePolicy.WriteBack
+		});
+		engine.Start();
+		HcxFileSystem fs = new HcxFileSystem(engine);
+
+		// Fast GetFileSecurityW path returns valid non-empty binary security descriptor.
+		byte[] sd = Array.Empty<byte>();
+		int secStatus = fs.GetSecurityByName(@"\alpha.bin", out uint attrs, ref sd);
+		Assert.Equal(0, secStatus);
+		Assert.NotEqual(0u, attrs);
+		Assert.NotNull(sd);
+		Assert.True(sd.Length > 0);
+
+		// Grow alpha.bin in Write-Back cache without flushing to HDD yet.
+		engine.WriteBlockRange("alpha.bin", 0, new byte[4096]);
+		Assert.True(engine.HasAnyDirtyBlocksFast);
+
+		// Open root directory and enumerate entries -> alpha.bin must report 4096 bytes, beta.bin 200 bytes.
+		Assert.Equal(0, fs.Open(@"\", 1, 0x80000000, out object dirNode, out object dirDesc, out _, out _));
+		try
+		{
+			object ctx = null!;
+			ulong alphaSize = 0;
+			ulong betaSize = 0;
+			while (fs.ReadDirectoryEntry(dirNode, dirDesc, null!, null!, ref ctx, out string name, out Fsp.Interop.FileInfo entryInfo))
+			{
+				if (name == "alpha.bin") alphaSize = entryInfo.FileSize;
+				if (name == "beta.bin") betaSize = entryInfo.FileSize;
+			}
+			Assert.Equal(4096UL, alphaSize);
+			Assert.Equal(200UL, betaSize);
+		}
+		finally
+		{
+			fs.Close(dirNode, dirDesc);
+		}
+	}
+
+	[Fact]
+	public void InMemoryVolumeStore_PagePoolReuseAndSpanLookup_ZeroHolesAcrossDeleteCycles()
+	{
+		InMemoryVolumeStore store = new InMemoryVolumeStore(8 * InMemoryVolumeStore.PageSize);
+		store.CreateEntry(@"\nested", isDirectory: true, 0, null, 0);
+		store.CreateEntry(@"\nested\sub", isDirectory: true, 0, null, 0);
+
+		byte[] dirty = Enumerable.Repeat((byte)0xFE, InMemoryVolumeStore.PageSize + 512).ToArray();
+		byte[] verify = new byte[InMemoryVolumeStore.PageSize + 512];
+
+		for (int round = 0; round < 20; round++)
+		{
+			string p1 = $@"\nested\sub\temp_{round}.bin";
+			store.CreateEntryWithHandle(p1, isDirectory: false, 0, null, 0, out InMemoryNodeHandle h1);
+			store.WriteFileByHandle(h1, 0, dirty, false, false, out _);
+			Assert.True(store.Delete(p1)); // Returns dirty pages to pool (must be zero-cleared)
+
+			string p2 = $@"\nested\sub\sparse_{round}.bin";
+			store.CreateEntry(p2, isDirectory: false, 0, null, (ulong)verify.Length);
+			store.SetFileSize(p2, verify.Length, setAllocationSize: false);
+			Array.Fill(verify, (byte)0x99);
+			int read = store.ReadFile(p2, 0, verify, out bool eof);
+			Assert.False(eof);
+			Assert.Equal(verify.Length, read);
+			Assert.All(verify, b => Assert.Equal((byte)0, b));
+			Assert.True(store.Delete(p2));
+		}
+	}
+
+	[Fact]
+	public void MetadataManager_ZeroAllocSaveAndLoad_RoundTripsAndRejectsCorruption()
+	{
+		string metaPath = Path.Combine(_tempRoot, "meta_test.dat");
+		MetadataManager mgr = new MetadataManager(metaPath);
+
+		PersistedBlockEntry[] entries =
+		{
+			new PersistedBlockEntry { RelativePath = @"games\データ\pack01.pak", BlockIndex = 0, SlotIndex = 0, ValidLength = 65536, BackingFileSize = 131072, BackingLastWriteUtcTicks = 999L, IsValid = true, IsDirty = false, AiScore = 8.5, LastAccessUtcTicks = 1234L },
+			new PersistedBlockEntry { RelativePath = @"games\データ\pack01.pak", BlockIndex = 1, SlotIndex = 1, ValidLength = 65536, BackingFileSize = 131072, BackingLastWriteUtcTicks = 999L, IsValid = true, IsDirty = true, AiScore = 9.5, LastAccessUtcTicks = 5678L },
+			new PersistedBlockEntry { RelativePath = @"db\main.sqlite", BlockIndex = 4, SlotIndex = 2, ValidLength = 4096, BackingFileSize = 266240, BackingLastWriteUtcTicks = 777L, IsValid = true, IsDirty = false, AiScore = 3.2, LastAccessUtcTicks = 9012L }
+		};
+
+		mgr.SaveMetadata(65536, cleanShutdown: true, entries);
+		var loaded = mgr.LoadMetadata(65536);
+		Assert.True(loaded.Loaded);
+		Assert.True(loaded.CleanShutdown);
+		Assert.Equal(3, loaded.Entries.Count);
+		Assert.Same(loaded.Entries[0].RelativePath, loaded.Entries[1].RelativePath); // Consecutive path deduplicated!
+		Assert.Equal(@"db\main.sqlite", loaded.Entries[2].RelativePath);
+		Assert.True(loaded.Entries[1].IsDirty);
+
+		// Flip 1 byte -> SHA-256 verification must reject tampered metadata.
+		byte[] raw = File.ReadAllBytes(metaPath);
+		raw[20] ^= 0xFF;
+		File.WriteAllBytes(metaPath, raw);
+		Assert.False(mgr.LoadMetadata(65536).Loaded);
+	}
+
+	[Fact]
+	public void HcxControlPipe_ChunkedBoundedLineRead_HandlesMultiChunkPayloadAccurately()
+	{
+		string pipeName = $"HCX_ChunkTest_{Guid.NewGuid():N}";
+		string largeEcho = new string('X', 3500); // Crosses 1024-char chunk boundary multiple times
+		using HcxControlPipeServer server = new HcxControlPipeServer((action, payload) =>
+		{
+			string msg = payload.GetProperty("text").GetString()!;
+			return new { action, len = msg.Length, match = msg == largeEcho };
+		}, pipeName);
+
+		Assert.True(HcxControlPipeClient.TrySend("echo_large", new { text = largeEcho }, out var data, out string? err, pipeName));
+		Assert.Null(err);
+		Assert.NotNull(data);
+		Assert.Equal(3500, data!["len"]!.GetValue<int>());
+		Assert.True(data["match"]!.GetValue<bool>());
+	}
+
+	[Fact]
+	public void HcxFileSystem_DriveRootTarget_ResolvesDriveRootInsteadOfProcessWorkingDirectory()
+	{
+		// Regression test: when CWD is a subdirectory on a drive (e.g. E:\HCX),
+		// TargetRootPath = "E:\" (or "E:") must resolve to the true drive root "E:\", NEVER the CWD!
+		string cwd = Environment.CurrentDirectory;
+		string? driveRoot = Path.GetPathRoot(cwd);
+		if (string.IsNullOrEmpty(driveRoot) || !Directory.Exists(driveRoot))
+		{
+			return;
+		}
+
+		Assert.Equal(driveRoot, CacheOptions.NormalizeDirectoryPath(driveRoot));
+		Assert.Equal(driveRoot, CacheOptions.NormalizeDirectoryPath(driveRoot.TrimEnd('\\')));
+
+		using HybridCacheEngine engine = new HybridCacheEngine(new CacheOptions
+		{
+			TargetRootPath = driveRoot,
+			SsdCacheDirectory = _ssdDir,
+			RamCacheSizeBytes = 2 * 65536,
+			SsdCacheSizeBytes = 2 * 65536
+		});
+		engine.Start();
+		HcxFileSystem fs = new HcxFileSystem(engine);
+
+		Assert.Equal(0, fs.Open(@"\", 1, 0x80000000, out object rootNode, out object rootDesc, out _, out _));
+		try
+		{
+			object ctx = null!;
+			System.Collections.Generic.List<string> names = new System.Collections.Generic.List<string>();
+			while (fs.ReadDirectoryEntry(rootNode, rootDesc, "*", null!, ref ctx, out string name, out _))
+			{
+				names.Add(name);
+			}
+			// Virtual drive root must NOT emit "." or ".."
+			Assert.DoesNotContain(".", names);
+			Assert.DoesNotContain("..", names);
+
+			// Must contain the top-level folder of CWD on that drive (e.g. "HCX" or "Users"), proving it listed driveRoot and not CWD itself!
+			string relFromDrive = cwd.Substring(driveRoot.Length).TrimStart('\\');
+			if (!string.IsNullOrEmpty(relFromDrive))
+			{
+				string topFolder = relFromDrive.Split('\\')[0];
+				Assert.Contains(topFolder, names, StringComparer.OrdinalIgnoreCase);
+			}
+		}
+		finally
+		{
+			fs.Close(rootNode, rootDesc);
+		}
+	}
 }

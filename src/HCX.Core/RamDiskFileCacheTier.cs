@@ -38,7 +38,6 @@ public sealed class RamDiskFileCacheTier : IL1CacheTier
 		public readonly Dictionary<string, Dictionary<long, int>> DirtyBlocksByFile = new Dictionary<string, Dictionary<long, int>>(StringComparer.OrdinalIgnoreCase);
 		public readonly Dictionary<string, long> DirtyMaxEndByFile = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
 		public long AccessClock;
-		public int ReadSampleCounter;
 		public int EvictCursor;
 		public int DirtyCount;
 
@@ -70,6 +69,7 @@ public sealed class RamDiskFileCacheTier : IL1CacheTier
 	public int ShardCount => _shards.Length;
 	public unsafe bool IsMemoryMapped => _mmfBasePtr != null && !_disposed;
 	public bool IsEnabled => _handle != null && _maxBlocks > 0 && !_disposed;
+	public bool HasDirtyBlocks => Volatile.Read(ref _totalDirtyCount) > 0;
 	public string BackendDescription => IsEnabled
 		? (IsMemoryMapped ? $"RAMDisk MMF ({CacheFilePath})" : $"RAMDisk ({CacheFilePath})")
 		: "OFF";
@@ -242,7 +242,7 @@ public sealed class RamDiskFileCacheTier : IL1CacheTier
 				{
 					long stamp = Interlocked.Increment(ref shard.AccessClock);
 					Volatile.Write(ref e.LastAccessStamp, stamp);
-					if ((unchecked(++shard.ReadSampleCounter) & 15) == 0)
+					if ((stamp & 15) == 0)
 					{
 						Volatile.Write(ref e.LastAccessUtcTicks, DateTime.UtcNow.Ticks);
 					}

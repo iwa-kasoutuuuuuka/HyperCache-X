@@ -822,6 +822,10 @@ public sealed class HcxMcpServer : IDisposable
 		bool minimized = GetOptionalBool(args, "minimized", false);
 		bool autoStartEngine = GetOptionalBool(args, "auto_start_engine", false);
 		string? explicitAppPath = GetOptionalString(args, "app_path");
+		if (!string.IsNullOrWhiteSpace(explicitAppPath))
+		{
+			_ = ResolveSafeAppExecutablePath(explicitAppPath);
+		}
 
 		// If HCX.App is already running (e.g., in the system tray), restore its window via IPC.
 		if (HcxControlPipeClient.TrySend("ping", null, out _, out _))

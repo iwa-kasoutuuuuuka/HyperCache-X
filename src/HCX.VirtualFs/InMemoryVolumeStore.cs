@@ -6,6 +6,7 @@ using System.Linq;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Threading;
+using HCX.Core;
 
 namespace HCX.VirtualFs;
 
@@ -56,6 +57,7 @@ public sealed class InMemoryVolumeStore
 	private const int PageShift = 16;
 	private const int PageMask = PageSize - 1;
 	private const int MaxPooledPages = 256; // 16 MB bounded page reuse pool
+	public const int MaxDirectoryDepth = 128;
 	private const int AllocationUnit = 4096;
 	private const int ErrorDiskFullHResult = unchecked((int)0x80070070);
 
@@ -279,6 +281,14 @@ public sealed class InMemoryVolumeStore
 			if (parent == null || !parent.IsDirectory || string.IsNullOrEmpty(name))
 			{
 				ThrowWin32(3); // ERROR_PATH_NOT_FOUND
+			}
+			if (CountPathDepth(path) > MaxDirectoryDepth)
+			{
+				ThrowWin32(206); // ERROR_FILENAME_EXCED_RANGE
+			}
+			if (name.IndexOf(':') >= 0)
+			{
+				ThrowWin32(123); // ERROR_INVALID_NAME
 			}
 			if (parent.Children!.ContainsKey(name))
 			{
@@ -960,7 +970,7 @@ public sealed class InMemoryVolumeStore
 		_lock.EnterReadLock();
 		try
 		{
-			SaveNodeRecursiveLocked(_root, rootFull, ref filesSaved, ref dirsSaved, ref bytesSaved);
+			SaveNodeRecursiveLocked(_root, rootFull, 0, ref filesSaved, ref dirsSaved, ref bytesSaved);
 		}
 		finally
 		{
@@ -985,19 +995,23 @@ public sealed class InMemoryVolumeStore
 		int dirsLoaded = 0;
 		long bytesLoaded = 0;
 
-		LoadDirectoryRecursive(rootFull, "\\", ref filesLoaded, ref dirsLoaded, ref bytesLoaded);
+		LoadDirectoryRecursive(rootFull, "\\", 0, ref filesLoaded, ref dirsLoaded, ref bytesLoaded);
 		return (filesLoaded, dirsLoaded, bytesLoaded);
 	}
 
-	private void SaveNodeRecursiveLocked(Node dirNode, string currentHostDir, ref int filesSaved, ref int dirsSaved, ref long bytesSaved)
+	private void SaveNodeRecursiveLocked(Node dirNode, string currentHostDir, int depth, ref int filesSaved, ref int dirsSaved, ref long bytesSaved)
 	{
-		if (!dirNode.IsDirectory || dirNode.Children == null)
+		if (depth > MaxDirectoryDepth || !dirNode.IsDirectory || dirNode.Children == null)
 		{
 			return;
 		}
 		foreach (Node child in dirNode.Children.Values)
 		{
-			if (string.IsNullOrEmpty(child.Name) || child.Name == "." || child.Name == ".." || child.Name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+			if (string.IsNullOrEmpty(child.Name) ||
+			    child.Name == "." ||
+			    child.Name == ".." ||
+			    child.Name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+			    CacheOptions.IsReservedWindowsDeviceName(child.Name))
 			{
 				continue;
 			}
@@ -1011,7 +1025,7 @@ public sealed class InMemoryVolumeStore
 			{
 				Directory.CreateDirectory(targetPath);
 				dirsSaved++;
-				SaveNodeRecursiveLocked(child, targetPath, ref filesSaved, ref dirsSaved, ref bytesSaved);
+				SaveNodeRecursiveLocked(child, targetPath, depth + 1, ref filesSaved, ref dirsSaved, ref bytesSaved);
 			}
 			else
 			{
@@ -1038,8 +1052,12 @@ public sealed class InMemoryVolumeStore
 		}
 	}
 
-	private void LoadDirectoryRecursive(string hostDir, string virtualParent, ref int filesLoaded, ref int dirsLoaded, ref long bytesLoaded)
+	private void LoadDirectoryRecursive(string hostDir, string virtualParent, int depth, ref int filesLoaded, ref int dirsLoaded, ref long bytesLoaded)
 	{
+		if (depth > MaxDirectoryDepth)
+		{
+			return;
+		}
 		foreach (string dir in Directory.EnumerateDirectories(hostDir))
 		{
 			try
@@ -1052,7 +1070,7 @@ public sealed class InMemoryVolumeStore
 					CreateEntry(vPath, isDirectory: true, (uint)FileAttributes.Directory, null, 0);
 					dirsLoaded++;
 				}
-				LoadDirectoryRecursive(dir, vPath, ref filesLoaded, ref dirsLoaded, ref bytesLoaded);
+				LoadDirectoryRecursive(dir, vPath, depth + 1, ref filesLoaded, ref dirsLoaded, ref bytesLoaded);
 			}
 			catch
 			{
@@ -1104,20 +1122,14 @@ public sealed class InMemoryVolumeStore
 
 	private static void ValidateBackupDirectory(string backupDirectory, bool mustExist)
 	{
-		if (string.IsNullOrWhiteSpace(backupDirectory) || backupDirectory.IndexOf('\0') >= 0)
+		if (CacheOptions.IsUnsafeDeviceOrSpecialPath(backupDirectory))
 		{
-			throw new ArgumentException("Backup directory path is invalid.", nameof(backupDirectory));
+			throw new ArgumentException("Backup directory path is invalid or uses a disallowed device/reserved name.", nameof(backupDirectory));
 		}
-		if (backupDirectory.StartsWith(@"\\?\", StringComparison.Ordinal) ||
-		    backupDirectory.StartsWith(@"\\.\", StringComparison.Ordinal))
+		string full = CacheOptions.NormalizeDirectoryPath(backupDirectory);
+		if (CacheOptions.HasAnyReparsePointInAncestry(full))
 		{
-			throw new ArgumentException("Raw device paths are disallowed for RAM disk backup.", nameof(backupDirectory));
-		}
-		string full = Path.GetFullPath(backupDirectory);
-		if ((Directory.Exists(full) || File.Exists(full)) &&
-		    (File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0)
-		{
-			throw new UnauthorizedAccessException($"Refusing to use reparse point as RAM disk backup directory: {full}");
+			throw new UnauthorizedAccessException($"Refusing to use or traverse reparse point for RAM disk backup directory: {full}");
 		}
 		if (mustExist && !Directory.Exists(full))
 		{
@@ -1409,19 +1421,35 @@ public sealed class InMemoryVolumeStore
 		return pi == pattern.Length;
 	}
 
-	private static bool IsSubtreeContainsLocked(Node root, Node target)
+	private static int CountPathDepth(string path)
+	{
+		if (string.IsNullOrEmpty(path)) return 0;
+		ReadOnlySpan<char> span = path.AsSpan().Trim('\\').Trim('/');
+		if (span.IsEmpty) return 0;
+		int depth = 1;
+		bool prevSep = false;
+		for (int i = 0; i < span.Length; i++)
+		{
+			bool isSep = span[i] == '\\' || span[i] == '/';
+			if (isSep && !prevSep) depth++;
+			prevSep = isSep;
+		}
+		return depth;
+	}
+
+	private static bool IsSubtreeContainsLocked(Node root, Node target, int depth = 0)
 	{
 		if (ReferenceEquals(root, target))
 		{
 			return true;
 		}
-		if (!root.IsDirectory || root.Children == null)
+		if (depth > MaxDirectoryDepth || !root.IsDirectory || root.Children == null)
 		{
 			return false;
 		}
 		foreach (Node child in root.Children.Values)
 		{
-			if (IsSubtreeContainsLocked(child, target))
+			if (IsSubtreeContainsLocked(child, target, depth + 1))
 			{
 				return true;
 			}

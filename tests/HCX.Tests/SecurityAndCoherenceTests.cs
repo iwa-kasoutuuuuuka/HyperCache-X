@@ -497,4 +497,139 @@ public sealed class SecurityAndCoherenceTests : IDisposable
 		Assert.Equal(1024, loaded.SavedRamDisks[0].CapacityMb);
 		Assert.Equal("MYRAMDISK", loaded.SavedRamDisks[0].VolumeLabel);
 	}
+
+	[Fact]
+	public void UnsafePathFilter_BlocksForwardSlashDevice_GlobalRoot_ReservedDosNames_And_Ads()
+	{
+		string[] malicious =
+		{
+			@"//./PhysicalDrive0",
+			@" //.\PhysicalDrive0",
+			@"//?/Volume{1234}",
+			@"\??\C:\Windows",
+			@"C:\GLOBALROOT\Device\Harddisk0",
+			@"C:\safe\CON",
+			@"C:\safe\NUL.txt",
+			@"C:\safe\COM1\sub",
+			@"C:\safe\LPT9.dat",
+			@"C:\safe\normal.txt:hidden_stream"
+		};
+
+		foreach (string bad in malicious)
+		{
+			Assert.True(CacheOptions.IsUnsafeDeviceOrSpecialPath(bad), $"Expected unsafe: {bad}");
+			Assert.Throws<ArgumentException>(() => new CacheOptions
+			{
+				TargetRootPath = bad,
+				SsdCacheSizeBytes = 0
+			}.Validate());
+		}
+
+		AppSettings sanitized = AppSettingsManager.Sanitize(new AppSettings
+		{
+			TargetPath = @"//./PhysicalDrive0",
+			SsdRoot = @"C:\dir\CON.txt"
+		});
+		Assert.Null(sanitized.TargetPath);
+		Assert.Null(sanitized.SsdRoot);
+	}
+
+	[Fact]
+	public void SsdFileCacheTier_DeleteCacheFiles_RemovesCacheMetadataDatAndRejectsTraversalId()
+	{
+		string dir = Path.Combine(_tempRoot, "ssd_clean_test");
+		Directory.CreateDirectory(dir);
+		File.WriteAllBytes(Path.Combine(dir, "cache_abc123.bin"), new byte[] { 1, 2, 3 });
+		File.WriteAllBytes(Path.Combine(dir, "cache_metadata_abc123.dat"), new byte[] { 4, 5, 6 });
+		File.WriteAllBytes(Path.Combine(dir, "cache_metadata_abc123.dat.tmp"), new byte[] { 7 });
+		File.WriteAllBytes(Path.Combine(dir, "keep_user_file.txt"), new byte[] { 9 });
+
+		Assert.Throws<ArgumentException>(() => SsdFileCacheTier.DeleteCacheFiles(dir, @"..\*"));
+
+		int deleted = SsdFileCacheTier.DeleteCacheFiles(dir, "abc123");
+		Assert.Equal(3, deleted);
+		Assert.False(File.Exists(Path.Combine(dir, "cache_abc123.bin")));
+		Assert.False(File.Exists(Path.Combine(dir, "cache_metadata_abc123.dat")));
+		Assert.True(File.Exists(Path.Combine(dir, "keep_user_file.txt")));
+	}
+
+	[Fact]
+	public async System.Threading.Tasks.Task McpServer_RunAsync_OversizedLineGuard_RejectsAndContinuesServing()
+	{
+		using HCX.Mcp.HcxMcpServer server = new HCX.Mcp.HcxMcpServer(TextWriter.Null);
+		string oversized = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"pad\":\"" + new string('A', HCX.Mcp.HcxMcpServer.MaxJsonRpcLineChars + 2048) + "\"}";
+		string validPing = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}";
+		using StringReader reader = new StringReader(oversized + "\n" + validPing + "\n");
+		using StringWriter writer = new StringWriter();
+
+		await server.RunAsync(reader, writer);
+
+		string[] lines = writer.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+		Assert.Equal(2, lines.Length);
+		Assert.Contains("-32600", lines[0]);
+		Assert.Contains("\"id\":2", lines[1]);
+		Assert.Contains("\"result\":{}", lines[1]);
+	}
+
+	[Fact]
+	public void AncestryReparsePointGuard_BlocksSubdirectoryInsideJunction()
+	{
+		string realOutside = Path.Combine(_tempRoot, "real_outside");
+		string subInsideOutside = Path.Combine(realOutside, "innocent_sub");
+		Directory.CreateDirectory(subInsideOutside);
+
+		string junctionParent = Path.Combine(_tempRoot, "junction_parent");
+		var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{junctionParent}\" \"{realOutside}\"")
+		{
+			UseShellExecute = false,
+			CreateNoWindow = true,
+			RedirectStandardOutput = true,
+			RedirectStandardError = true
+		};
+		using (System.Diagnostics.Process? p = System.Diagnostics.Process.Start(psi))
+		{
+			p?.WaitForExit(5000);
+			Assert.True(p != null && p.ExitCode == 0);
+		}
+
+		try
+		{
+			string sneakySubPath = Path.Combine(junctionParent, "innocent_sub");
+			Assert.True(CacheOptions.HasAnyReparsePointInAncestry(sneakySubPath));
+
+			InMemoryVolumeStore store = new InMemoryVolumeStore(InMemoryVolumeStore.PageSize * 4);
+			Assert.Throws<UnauthorizedAccessException>(() => store.SaveToDirectory(sneakySubPath));
+		}
+		finally
+		{
+			try { if (Directory.Exists(junctionParent)) Directory.Delete(junctionParent, false); } catch { }
+		}
+	}
+
+	[Fact]
+	public void InMemoryVolumeStore_EnforcesMaxDirectoryDepth_And_HcxFileSystem_BlocksAds()
+	{
+		InMemoryVolumeStore store = new InMemoryVolumeStore(InMemoryVolumeStore.PageSize * 4);
+		string current = "";
+		for (int d = 1; d <= InMemoryVolumeStore.MaxDirectoryDepth; d++)
+		{
+			current += $@"\d{d}";
+			store.CreateEntry(current, isDirectory: true, 0, null, 0);
+		}
+		IOException depthEx = Assert.Throws<IOException>(() =>
+			store.CreateEntry(current + @"\too_deep", isDirectory: true, 0, null, 0));
+		Assert.Equal(unchecked((int)0x800700CE), depthEx.HResult); // ERROR_FILENAME_EXCED_RANGE (206)
+
+		using HybridCacheEngine engine = new HybridCacheEngine(new CacheOptions
+		{
+			TargetRootPath = _targetDir,
+			SsdCacheDirectory = _ssdDir,
+			RamCacheSizeBytes = 2 * 65536,
+			SsdCacheSizeBytes = 2 * 65536
+		});
+		HcxFileSystem fs = new HcxFileSystem(engine);
+		IOException adsEx = Assert.Throws<IOException>(() =>
+			fs.Create(@"\normal.txt:evil_ads", 0, 0x40000000, 0, null!, 0, out _, out _, out _, out _));
+		Assert.Equal(unchecked((int)0x8007007B), adsEx.HResult); // ERROR_INVALID_NAME (123)
+	}
 }

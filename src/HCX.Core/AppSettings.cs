@@ -90,6 +90,11 @@ public static class AppSettingsManager
 			{
 				return new AppSettings();
 			}
+			FileInfo fi = new FileInfo(target);
+			if (fi.Length <= 0 || fi.Length > 1024 * 1024)
+			{
+				return new AppSettings();
+			}
 			string json = File.ReadAllText(target);
 			if (string.IsNullOrWhiteSpace(json))
 			{
@@ -296,15 +301,11 @@ public static class AppSettingsManager
 
 	private static string? SanitizeFsDirectory(string? path, bool forbidInternalHcx)
 	{
-		if (string.IsNullOrWhiteSpace(path) ||
-		    path.IndexOf('\0') >= 0 ||
-		    path.Any(char.IsControl) ||
-		    path.StartsWith(@"\\.\", StringComparison.Ordinal) ||
-		    path.StartsWith(@"\\?\", StringComparison.Ordinal))
+		if (CacheOptions.IsUnsafeDeviceOrSpecialPath(path))
 		{
 			return null;
 		}
-		string trimmed = path.Trim();
+		string trimmed = path!.Trim();
 		if (forbidInternalHcx)
 		{
 			string norm = trimmed.TrimEnd('\\');

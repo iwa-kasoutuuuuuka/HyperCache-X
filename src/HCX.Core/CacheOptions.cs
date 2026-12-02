@@ -85,11 +85,126 @@ public sealed class CacheOptions
 		return Convert.ToHexString(hash, 0, 8).ToLowerInvariant();
 	}
 
+	public static bool IsUnsafeDeviceOrSpecialPath(string? rawPath)
+	{
+		if (string.IsNullOrWhiteSpace(rawPath))
+		{
+			return true;
+		}
+		foreach (char ch in rawPath)
+		{
+			if (char.IsControl(ch))
+			{
+				return true;
+			}
+		}
+
+		string trimmed = rawPath.Trim();
+		string slashNorm = trimmed.Replace('/', '\\');
+		if (slashNorm.StartsWith(@"\\?\", StringComparison.OrdinalIgnoreCase) ||
+		    slashNorm.StartsWith(@"\\.\", StringComparison.OrdinalIgnoreCase) ||
+		    slashNorm.StartsWith(@"\??\", StringComparison.OrdinalIgnoreCase) ||
+		    slashNorm.Contains("GLOBALROOT", StringComparison.OrdinalIgnoreCase))
+		{
+			return true;
+		}
+
+		// Block NTFS Alternate Data Streams (':' anywhere other than drive-letter index 1).
+		int firstColon = slashNorm.IndexOf(':');
+		if (firstColon >= 0)
+		{
+			if (firstColon != 1 || !char.IsAsciiLetter(slashNorm[0]) || slashNorm.IndexOf(':', 2) >= 0)
+			{
+				return true;
+			}
+		}
+
+		// Block Windows reserved DOS device names in any path segment (e.g. CON, NUL, COM1, LPT1, CON.txt).
+		ReadOnlySpan<char> span = slashNorm.AsSpan();
+		int startIdx = (span.Length >= 2 && span[1] == ':') ? 2 : 0;
+		int i = startIdx;
+		while (i < span.Length)
+		{
+			while (i < span.Length && span[i] == '\\') i++;
+			int segStart = i;
+			while (i < span.Length && span[i] != '\\') i++;
+			if (i > segStart && IsReservedWindowsDeviceName(span.Slice(segStart, i - segStart)))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	public static bool IsReservedWindowsDeviceName(ReadOnlySpan<char> segment)
+	{
+		segment = segment.TrimEnd(' ').TrimEnd('.');
+		if (segment.IsEmpty)
+		{
+			return false;
+		}
+		int dot = segment.IndexOf('.');
+		ReadOnlySpan<char> stem = dot >= 0 ? segment.Slice(0, dot) : segment;
+		if (stem.Equals("CON", StringComparison.OrdinalIgnoreCase) ||
+		    stem.Equals("PRN", StringComparison.OrdinalIgnoreCase) ||
+		    stem.Equals("AUX", StringComparison.OrdinalIgnoreCase) ||
+		    stem.Equals("NUL", StringComparison.OrdinalIgnoreCase) ||
+		    stem.Equals("CONIN$", StringComparison.OrdinalIgnoreCase) ||
+		    stem.Equals("CONOUT$", StringComparison.OrdinalIgnoreCase) ||
+		    stem.Equals("CLOCK$", StringComparison.OrdinalIgnoreCase))
+		{
+			return true;
+		}
+		if (stem.Length == 4 &&
+		    (stem.StartsWith("COM", StringComparison.OrdinalIgnoreCase) || stem.StartsWith("LPT", StringComparison.OrdinalIgnoreCase)) &&
+		    stem[3] >= '1' && stem[3] <= '9')
+		{
+			return true;
+		}
+		return false;
+	}
+
+	public static bool HasAnyReparsePointInAncestry(string fullPath)
+	{
+		string? root = Path.GetPathRoot(fullPath);
+		int rootLen = string.IsNullOrEmpty(root) ? 0 : root.Length;
+		int pos = rootLen;
+		while (pos <= fullPath.Length)
+		{
+			int nextSep = pos < fullPath.Length ? fullPath.IndexOf('\\', pos) : -1;
+			string prefix = nextSep < 0 ? fullPath : fullPath.Substring(0, nextSep);
+			if (prefix.Length > rootLen && (Directory.Exists(prefix) || File.Exists(prefix)))
+			{
+				try
+				{
+					if ((File.GetAttributes(prefix) & FileAttributes.ReparsePoint) != 0)
+					{
+						return true;
+					}
+				}
+				catch
+				{
+					return true;
+				}
+			}
+			if (nextSep < 0)
+			{
+				break;
+			}
+			pos = nextSep + 1;
+		}
+		return false;
+	}
+
 	public void Validate()
 	{
 		if (string.IsNullOrWhiteSpace(TargetRootPath))
 		{
 			throw new ArgumentException("TargetRootPath must not be empty.", nameof(TargetRootPath));
+		}
+		if (IsUnsafeDeviceOrSpecialPath(TargetRootPath))
+		{
+			throw new ArgumentException("Raw device/volume or reserved paths are disallowed for TargetRootPath.", nameof(TargetRootPath));
 		}
 		string fullTarget = NormalizeDirectoryPath(TargetRootPath);
 		if (!Directory.Exists(fullTarget))
@@ -114,16 +229,14 @@ public sealed class CacheOptions
 			{
 				throw new ArgumentException("SsdCacheDirectory must be provided when SsdCacheSizeBytes > 0.", nameof(SsdCacheDirectory));
 			}
-			if (SsdCacheDirectory.StartsWith(@"\\?\", StringComparison.Ordinal) ||
-			    SsdCacheDirectory.StartsWith(@"\\.\", StringComparison.Ordinal))
+			if (IsUnsafeDeviceOrSpecialPath(SsdCacheDirectory))
 			{
 				throw new ArgumentException("Raw device/volume paths are disallowed for safety. Provide a filesystem directory for the cache file.", nameof(SsdCacheDirectory));
 			}
 		}
 		if (!string.IsNullOrWhiteSpace(RamDiskCacheDirectory))
 		{
-			if (RamDiskCacheDirectory.StartsWith(@"\\?\", StringComparison.Ordinal) ||
-			    RamDiskCacheDirectory.StartsWith(@"\\.\", StringComparison.Ordinal))
+			if (IsUnsafeDeviceOrSpecialPath(RamDiskCacheDirectory))
 			{
 				throw new ArgumentException("Raw device/volume paths are disallowed for safety. Provide a filesystem directory for the L1 RAMDisk cache file.", nameof(RamDiskCacheDirectory));
 			}

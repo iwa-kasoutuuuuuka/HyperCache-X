@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -23,6 +24,7 @@ public sealed class HcxMcpServer : IDisposable
 	public const string ServerName = "hypercache-x";
 	public const string ServerVersion = "2.4.0";
 	private const int MaxActiveSessions = 8;
+	public const int MaxJsonRpcLineChars = 262_144; // 256 KB DoS guard per JSON-RPC request line
 
 	private static readonly string[] SupportedProtocolVersions =
 	{
@@ -58,33 +60,118 @@ public sealed class HcxMcpServer : IDisposable
 
 	public async Task RunAsync(TextReader input, TextWriter output, CancellationToken cancellationToken = default)
 	{
-		while (!cancellationToken.IsCancellationRequested)
+		char[] chunkBuf = ArrayPool<char>.Shared.Rent(4096);
+		int chunkPos = 0;
+		int chunkLen = 0;
+		System.Text.StringBuilder sb = new System.Text.StringBuilder(512);
+		bool discardingOversizedLine = false;
+
+		try
 		{
-			string? line;
-			try
+			while (!cancellationToken.IsCancellationRequested)
 			{
-				line = await input.ReadLineAsync(cancellationToken).ConfigureAwait(false);
-			}
-			catch (OperationCanceledException)
-			{
-				break;
-			}
+				if (chunkPos >= chunkLen)
+				{
+					chunkPos = 0;
+					try
+					{
+						chunkLen = await input.ReadAsync(chunkBuf.AsMemory(), cancellationToken).ConfigureAwait(false);
+					}
+					catch (OperationCanceledException)
+					{
+						break;
+					}
 
-			if (line == null)
-			{
-				break;
-			}
-			if (string.IsNullOrWhiteSpace(line))
-			{
-				continue;
-			}
+					if (chunkLen <= 0)
+					{
+						if (!discardingOversizedLine && sb.Length > 0)
+						{
+							string finalLine = sb.ToString();
+							sb.Clear();
+							if (!string.IsNullOrWhiteSpace(finalLine))
+							{
+								string? finalResp = ProcessMessage(finalLine);
+								if (finalResp != null)
+								{
+									await output.WriteLineAsync(finalResp).ConfigureAwait(false);
+									await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+								}
+							}
+						}
+						break;
+					}
+				}
 
-			string? response = ProcessMessage(line);
-			if (response != null)
-			{
-				await output.WriteLineAsync(response).ConfigureAwait(false);
-				await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+				int nlIdx = Array.IndexOf(chunkBuf, '\n', chunkPos, chunkLen - chunkPos);
+				if (nlIdx >= 0)
+				{
+					int segLen = nlIdx - chunkPos;
+					chunkPos = nlIdx + 1;
+
+					if (discardingOversizedLine)
+					{
+						discardingOversizedLine = false;
+						sb.Clear();
+						string errResp = BuildErrorResponse(null, -32600, $"Invalid Request: message exceeds {MaxJsonRpcLineChars} characters.");
+						await output.WriteLineAsync(errResp).ConfigureAwait(false);
+						await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+						continue;
+					}
+
+					if (sb.Length + segLen > MaxJsonRpcLineChars)
+					{
+						sb.Clear();
+						string errResp = BuildErrorResponse(null, -32600, $"Invalid Request: message exceeds {MaxJsonRpcLineChars} characters.");
+						await output.WriteLineAsync(errResp).ConfigureAwait(false);
+						await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+						continue;
+					}
+
+					if (segLen > 0)
+					{
+						sb.Append(chunkBuf, nlIdx - segLen, segLen);
+					}
+					if (sb.Length > 0 && sb[sb.Length - 1] == '\r')
+					{
+						sb.Length--;
+					}
+
+					string line = sb.ToString();
+					sb.Clear();
+					if (string.IsNullOrWhiteSpace(line))
+					{
+						continue;
+					}
+
+					string? response = ProcessMessage(line);
+					if (response != null)
+					{
+						await output.WriteLineAsync(response).ConfigureAwait(false);
+						await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+					}
+				}
+				else
+				{
+					int rem = chunkLen - chunkPos;
+					chunkPos = chunkLen;
+					if (!discardingOversizedLine)
+					{
+						if (sb.Length + rem > MaxJsonRpcLineChars)
+						{
+							sb.Clear();
+							discardingOversizedLine = true;
+						}
+						else
+						{
+							sb.Append(chunkBuf, chunkLen - rem, rem);
+						}
+					}
+				}
 			}
+		}
+		finally
+		{
+			ArrayPool<char>.Shared.Return(chunkBuf);
 		}
 	}
 
@@ -901,14 +988,11 @@ public sealed class HcxMcpServer : IDisposable
 	{
 		if (!string.IsNullOrWhiteSpace(explicitAppPath))
 		{
-			string trimmed = explicitAppPath.Trim();
-			if (trimmed.IndexOf('\0') >= 0 ||
-			    trimmed.StartsWith(@"\\?\", StringComparison.Ordinal) ||
-			    trimmed.StartsWith(@"\\.\", StringComparison.Ordinal))
+			if (CacheOptions.IsUnsafeDeviceOrSpecialPath(explicitAppPath))
 			{
-				throw new ArgumentException("app_path must not be a raw device path or contain NUL characters.");
+				throw new ArgumentException("app_path must not be a raw device/reserved path or contain control characters.");
 			}
-			string full = Path.GetFullPath(trimmed);
+			string full = Path.GetFullPath(explicitAppPath.Trim());
 			if (!string.Equals(Path.GetFileName(full), "HCX.App.exe", StringComparison.OrdinalIgnoreCase))
 			{
 				throw new ArgumentException("app_path must point specifically to HCX.App.exe.");
@@ -917,9 +1001,9 @@ public sealed class HcxMcpServer : IDisposable
 			{
 				throw new FileNotFoundException($"HCX.App.exe not found at: {full}");
 			}
-			if ((File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0)
+			if (CacheOptions.HasAnyReparsePointInAncestry(full))
 			{
-				throw new UnauthorizedAccessException("app_path must not be a symbolic link or reparse point.");
+				throw new UnauthorizedAccessException("app_path must not traverse a symbolic link or reparse point.");
 			}
 			return full;
 		}
@@ -983,23 +1067,18 @@ public sealed class HcxMcpServer : IDisposable
 
 	private static string ValidateSafeDirectoryPath(string rawPath, string paramName, bool mustExist)
 	{
-		if (rawPath.IndexOf('\0') >= 0)
+		if (CacheOptions.IsUnsafeDeviceOrSpecialPath(rawPath))
 		{
-			throw new ArgumentException($"{paramName} contains invalid NUL character.");
+			throw new ArgumentException($"{paramName} must not be a raw device, reserved name, ADS, or control-char path.");
 		}
-		if (rawPath.StartsWith(@"\\?\", StringComparison.Ordinal) ||
-		    rawPath.StartsWith(@"\\.\", StringComparison.Ordinal))
-		{
-			throw new ArgumentException($"{paramName} must not be a raw device/volume path.");
-		}
-		string full = Path.GetFullPath(rawPath);
+		string full = CacheOptions.NormalizeDirectoryPath(rawPath);
 		if (mustExist && !Directory.Exists(full))
 		{
 			throw new DirectoryNotFoundException($"Directory not found for {paramName}: {full}");
 		}
-		if (Directory.Exists(full) && (File.GetAttributes(full) & FileAttributes.ReparsePoint) != 0)
+		if (CacheOptions.HasAnyReparsePointInAncestry(full))
 		{
-			throw new UnauthorizedAccessException($"{paramName} must not be a symbolic link or directory junction: {full}");
+			throw new UnauthorizedAccessException($"{paramName} must not be or traverse a symbolic link or directory junction: {full}");
 		}
 		return full;
 	}

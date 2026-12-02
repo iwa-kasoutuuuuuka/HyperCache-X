@@ -119,6 +119,12 @@ public sealed class MetadataManager
 			return (false, true, new List<PersistedBlockEntry>());
 		}
 
+		FileInfo metaInfo = new FileInfo(_metadataPath);
+		if (metaInfo.Length < 49 || metaInfo.Length > 256L * 1024 * 1024)
+		{
+			return (false, false, new List<PersistedBlockEntry>());
+		}
+
 		byte[] allBytes = File.ReadAllBytes(_metadataPath);
 		if (allBytes.Length < 49) // minimum header (17) + sha256 (32)
 		{

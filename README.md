@@ -64,7 +64,9 @@
    - **L1 キャッシュ**: 既存の RAMDisk があれば自動検出・優先使用（MMF ゼロシステムコール）、無ければプロセス内 RAM を使用。
    - **L2 SSD キャッシュ先**: 高速な内蔵 SSD（例: `C:\`）と上限容量を選択。
    - **仮想ドライブ**: 空きドライブ文字（例: `O:` / `Y:`）を選択。
-4. **加速開始**: 右下固定アクションバーの **「エンジンの起動」** を押すと仮想ドライブがマウントされます。以降は元の HDD の代わりに **マウントされた仮想ドライブ経由でファイルを開く・読み書きする** だけで 3 階層キャッシュが効きます。
+4. **加速開始**: 右下固定アクションバーの **「エンジンの起動」** を押すと仮想ドライブ（例: `HCX (E:) (Y:)`）がマウントされます。
+   - **仮想ドライブとは？**: 元の HDD（例: `E:\`）に対する **高速化専用の入り口（窓口）** です。ファイルの実体は元の HDD にあり、容量が 2 倍になるわけではありません。
+   - **重要**: 元の `E:\` を直接開いても HCX を通らず数値は `0` のままです。**必ずマウントされた仮想ドライブ（`Y:\` 等）経由でファイルを開く・読み書き**してください（同じファイルを 2 回読むとヒット率が上がります）。
 5. **常駐・自動復元（任意）**: 「前回設定を記憶・起動時に自動復元」「Windows 起動時にトレイ常駐 (`--minimized`)」を ON にすると、次回からバックグラウンドで自動加速されます（ウィンドウ右上の `×` はシステムトレイ格納、完全終了はトレイ右クリック →「完全に終了」または MCP `hcx_live_app_exit`）。
 
 ---
@@ -86,9 +88,9 @@
 
 ## セキュリティ・堅牢性設計
 
-- **生ディスク／生ボリューム書き込み禁止**: `CacheOptions.Validate()`・`AppSettingsManager.Sanitize()`・`InMemoryVolumeStore`・`HCX.Mcp` の全入口で `\\?\` / `\\.\` の生デバイスパスを拒否。
-- **Named Pipe ユーザー分離 ACL & DoS 耐性**: `HcxControlPipeServer` は `WindowsIdentity.GetCurrent().User` のみに `FullControl` を付与し、最大 4 並列セマフォ・5 秒読み取りタイムアウト・64 KB 行サイズ上限で Slowloris / OOM を防止。
-- **パストラバーサル & リンク越境 & 再帰キャッシュ防止**: 字句境界検証、`..`・NUL バイト・`.hcx` / `.hcx_bench_*` の遮断、ジャンクション／シンボリックリンクの解決先ルート境界チェックに加え、`WarmPath`・`InMemoryVolumeStore.SaveToDirectory`・`HCX.Mcp` 全パスで Reparse Point スキップ／拒否を徹底。
+- **生ディスク／予約デバイス名／ADS の一元遮断**: `CacheOptions.IsUnsafeDeviceOrSpecialPath` により、`\\?\` / `\\.\` / `//./` / `\??\` / `GLOBALROOT`、Windows 予約デバイス名（`CON`, `NUL`, `COM1`〜`COM9`, `LPT1`〜`LPT9` 等）、NTFS 代替データストリーム（`:stream`）をエンジン・設定・RAM ディスク・仮想 FS・MCP の全入口で拒否。
+- **Named Pipe ユーザー分離 ACL & OOM DoS 耐性**: `HcxControlPipeServer` は `WindowsIdentity.GetCurrent().User` のみに `FullControl` を付与し、最大 4 並列セマフォ・5 秒タイムアウト・64 KB 入力上限・512 KB 応答上限を設定。さらに MCP stdio 入力も 1 行 256 KB 上限（超過行は破棄して `-32600` 返却＆継続）、`settings.json` 1 MB 上限・L2 メタデータ 256 MB 上限でメモリ枯渇を防止。
+- **パストラバーサル & 全祖先ジャンクション越境 & 再帰制限**: 字句境界検証、`..`・NUL バイト・`.hcx` / `.hcx_bench_*` の遮断、ルートから末端までの全祖先ディレクトリに対する `ReparsePoint` 検査（`HasAnyReparsePointInAncestry`）、内蔵 RAM ディスクの最大 128 階層制限（`StackOverflowException` 防止）を徹底。
 - **最小権限 & 依存パッケージ監査**: `asInvoker` マニフェスト。全 5 プロジェクトで NuGet 既知脆弱性 **0 件**。
 
 ---
@@ -150,7 +152,7 @@ claude mcp add hypercache-x -- "E:\HCX\src\HCX.Mcp\bin\Release\net10.0-windows\H
 - [`src/HCX.VirtualFs`](src/HCX.VirtualFs/HCX.VirtualFs.csproj): WinFsp 仮想 FS・永続化対応内蔵 RAM ディスク (`HcxFileSystem`, `InMemoryVolumeStore`, `MemoryFileSystem`, `RamDiskHost`, `WinFspRuntime`)
 - [`src/HCX.App`](src/HCX.App/HCX.App.csproj): ダークモード WPF ダッシュボード（32×8 ヒートマップ、60 秒スパークライン、ホットファイル Top 10、事前ウォームアップ、永続 RAMDisk、バッテリー保護、ライブ MCP IPC）
 - [`src/HCX.Mcp`](src/HCX.Mcp/HCX.Mcp.csproj): 外部依存ゼロの MCP stdio サーバー（17 ツール）
-- [`tests/HCX.Tests`](tests/HCX.Tests/HCX.Tests.csproj): xUnit 自動テストスイート（**78 件** — セキュリティ回帰・ドライブ直下マウント回帰・Named Pipe IPC・Pre-Warm・永続 RAMDisk・シャード並列・ロックフリー最適化・MCP 17 ツール検証を含む）
+- [`tests/HCX.Tests`](tests/HCX.Tests/HCX.Tests.csproj): xUnit 自動テストスイート（**83 件** — セキュリティ回帰・ADS/予約名/祖先ジャンクション/DoS 検証・ドライブ直下マウント回帰・Named Pipe IPC・Pre-Warm・永続 RAMDisk・シャード並列・ロックフリー最適化・MCP 17 ツール検証を含む）
 
 ### ビルド・テスト・配布コマンド
 

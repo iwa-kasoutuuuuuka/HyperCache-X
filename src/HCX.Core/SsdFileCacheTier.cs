@@ -984,13 +984,44 @@ public sealed class SsdFileCacheTier : IDisposable
 
 	public static int DeleteCacheFiles(string cacheDirectory, string? instanceId = null)
 	{
-		if (string.IsNullOrWhiteSpace(cacheDirectory) || !Directory.Exists(cacheDirectory))
+		if (string.IsNullOrWhiteSpace(cacheDirectory) || CacheOptions.IsUnsafeDeviceOrSpecialPath(cacheDirectory) || !Directory.Exists(cacheDirectory))
 		{
 			return 0;
 		}
+		try
+		{
+			if ((File.GetAttributes(cacheDirectory) & FileAttributes.ReparsePoint) != 0)
+			{
+				return 0;
+			}
+		}
+		catch
+		{
+			return 0;
+		}
+
+		string suffix = "*";
+		if (!string.IsNullOrWhiteSpace(instanceId))
+		{
+			foreach (char c in instanceId)
+			{
+				if (!char.IsLetterOrDigit(c) && c != '_' && c != '-')
+				{
+					throw new ArgumentException("Invalid instanceId characters.", nameof(instanceId));
+				}
+			}
+			suffix = instanceId;
+		}
+
 		int deleted = 0;
-		string suffix = string.IsNullOrWhiteSpace(instanceId) ? "*" : instanceId;
-		string[] patterns = { $"cache_{suffix}.bin", $"metadata_{suffix}.json", $"metadata_{suffix}.json.tmp" };
+		string[] patterns =
+		{
+			$"cache_{suffix}.bin",
+			$"cache_metadata_{suffix}.dat",
+			$"cache_metadata_{suffix}.dat.tmp",
+			$"metadata_{suffix}.json",
+			$"metadata_{suffix}.json.tmp"
+		};
 		foreach (string pattern in patterns)
 		{
 			foreach (string file in Directory.EnumerateFiles(cacheDirectory, pattern, SearchOption.TopDirectoryOnly))

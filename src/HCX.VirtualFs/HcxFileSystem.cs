@@ -861,6 +861,10 @@ public sealed class HcxFileSystem : FileSystemBase
 		{
 			ThrowIoExceptionWithWin32(87); // ERROR_INVALID_PARAMETER
 		}
+		if (winFspFileName.IndexOf(':') >= 0)
+		{
+			ThrowIoExceptionWithWin32(123); // ERROR_INVALID_NAME (disallow NTFS Alternate Data Streams)
+		}
 		string rel = ToRelativePath(winFspFileName);
 		if (string.IsNullOrEmpty(rel))
 		{

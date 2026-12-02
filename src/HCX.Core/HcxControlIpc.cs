@@ -219,7 +219,7 @@ public static class HcxControlPipeClient
 
 			string req = JsonSerializer.Serialize(new { action, payload });
 			writer.WriteLine(req);
-			string? respLine = reader.ReadLine();
+			string? respLine = ReadBoundedLineSync(reader, 524288);
 			if (string.IsNullOrWhiteSpace(respLine))
 			{
 				error = "Empty response from HCX.App control pipe.";
@@ -245,6 +245,40 @@ public static class HcxControlPipeClient
 		{
 			error = ex.Message;
 			return false;
+		}
+	}
+
+	private static string? ReadBoundedLineSync(StreamReader reader, int maxChars)
+	{
+		StringBuilder sb = new StringBuilder(256);
+		char[] buf = ArrayPool<char>.Shared.Rent(1024);
+		try
+		{
+			while (sb.Length <= maxChars)
+			{
+				int toRead = Math.Min(buf.Length, maxChars + 1 - sb.Length);
+				int n = reader.Read(buf, 0, toRead);
+				if (n <= 0)
+				{
+					return sb.Length > 0 ? sb.ToString() : null;
+				}
+				int nlIdx = Array.IndexOf(buf, '\n', 0, n);
+				if (nlIdx >= 0)
+				{
+					int copyLen = nlIdx;
+					if (copyLen > 0 && buf[copyLen - 1] == '\r') copyLen--;
+					if (sb.Length + copyLen > maxChars) break;
+					if (copyLen > 0) sb.Append(buf, 0, copyLen);
+					if (sb.Length > 0 && sb[sb.Length - 1] == '\r') sb.Length--;
+					return sb.ToString();
+				}
+				sb.Append(buf, 0, n);
+			}
+			throw new InvalidOperationException($"IPC response exceeded maximum allowed length ({maxChars} chars).");
+		}
+		finally
+		{
+			ArrayPool<char>.Shared.Return(buf);
 		}
 	}
 }

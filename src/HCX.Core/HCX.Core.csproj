@@ -11,4 +11,11 @@
   <ItemGroup>
     <PackageReference Include="System.Management" Version="10.0.6" />
   </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\hcx-native\target\release\hcx_native.dll"
+          Condition="Exists('..\hcx-native\target\release\hcx_native.dll')"
+          Link="hcx_native.dll"
+          CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

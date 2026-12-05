@@ -695,6 +695,7 @@ public partial class MainWindow : Window
 			string l1Tag = profile.L1BackendMode;
 			L1BackendMode l1Mode = l1Tag switch
 			{
+				"NativeRustRam" => L1BackendMode.NativeRustRam,
 				"RamDiskFile" => L1BackendMode.RamDiskFile,
 				"InProcessRam" => L1BackendMode.InProcessRam,
 				"Disabled" => L1BackendMode.Disabled,
@@ -734,7 +735,7 @@ public partial class MainWindow : Window
 			}
 
 			long totalRam = DiskUtility.GetTotalPhysicalMemoryBytes();
-			bool willUseInProcessRam = l1Mb > 0 && (l1Mode == L1BackendMode.InProcessRam || (l1Mode == L1BackendMode.AutoPreferRamDisk && ramDiskDir == null));
+			bool willUseInProcessRam = l1Mb > 0 && (l1Mode == L1BackendMode.InProcessRam || l1Mode == L1BackendMode.NativeRustRam || (l1Mode == L1BackendMode.AutoPreferRamDisk && ramDiskDir == null));
 			long plannedInProcessBytes = willUseInProcessRam ? l1Mb * 1024L * 1024L : 0L;
 			long cumulativeInProcessBytes = _sessions.Sum(s => s.InProcessRamBytes) + plannedInProcessBytes;
 			if (willUseInProcessRam && cumulativeInProcessBytes > totalRam / 2)

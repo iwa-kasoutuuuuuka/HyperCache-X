@@ -74,6 +74,7 @@ public sealed class InMemoryVolumeStore
 		public long LastWriteUtcTicks;
 		public byte[] SecurityDescriptor = Array.Empty<byte>();
 		public long FileSize;
+		public ulong NativeFileId;
 		public readonly List<byte[]> Pages = new List<byte[]>();
 		public Dictionary<string, Node>? Children;
 
@@ -90,6 +91,7 @@ public sealed class InMemoryVolumeStore
 	private readonly ConcurrentBag<byte[]> _pagePool = new ConcurrentBag<byte[]>();
 	private int _pooledPageCount;
 	private readonly long _maxPages;
+	private readonly NativeVolumeBridge? _nativeVolume;
 	private readonly byte[] _defaultFileSd;
 	private readonly byte[] _defaultDirSd;
 	private Node _root;
@@ -100,8 +102,9 @@ public sealed class InMemoryVolumeStore
 	private int _dirCount;
 
 	public long CapacityBytes { get; }
+	public bool IsUsingNativeRustPages => _nativeVolume != null;
 
-	public InMemoryVolumeStore(long capacityBytes)
+	public InMemoryVolumeStore(long capacityBytes, bool preferNativeRustPages = true)
 	{
 		if (capacityBytes < PageSize)
 		{
@@ -113,6 +116,7 @@ public sealed class InMemoryVolumeStore
 		}
 		_maxPages = capacityBytes / PageSize;
 		CapacityBytes = _maxPages * PageSize;
+		_nativeVolume = preferNativeRustPages ? NativeVolumeBridge.TryCreate(CapacityBytes) : null;
 
 		_defaultFileSd = CreateDefaultSecurityDescriptor(isDirectory: false);
 		_defaultDirSd = CreateDefaultSecurityDescriptor(isDirectory: true);
@@ -164,7 +168,7 @@ public sealed class InMemoryVolumeStore
 		_lock.EnterReadLock();
 		try
 		{
-			long used = Volatile.Read(ref _allocatedPages) * PageSize;
+			long used = (_nativeVolume != null ? _nativeVolume.GetAllocatedPages() : Volatile.Read(ref _allocatedPages)) * PageSize;
 			return new RamDiskStats
 			{
 				CapacityBytes = CapacityBytes,
@@ -333,17 +337,39 @@ public sealed class InMemoryVolumeStore
 				Children = isDirectory ? new Dictionary<string, Node>(StringComparer.OrdinalIgnoreCase) : null
 			};
 
+			if (!isDirectory && _nativeVolume != null)
+			{
+				node.NativeFileId = _nativeVolume.CreateFile();
+			}
+
 			if (!isDirectory && allocationSize > 0)
 			{
 				if (allocationSize > (ulong)CapacityBytes)
 				{
+					if (_nativeVolume != null && node.NativeFileId != 0)
+					{
+						_nativeVolume.RemoveFile(node.NativeFileId);
+						node.NativeFileId = 0;
+					}
 					throw new IOException("RAM disk capacity exceeded.", ErrorDiskFullHResult);
 				}
-				long neededPages = (long)((allocationSize + PageSize - 1) >> PageShift);
-				ReservePagesAtomic(neededPages);
-				while (node.Pages.Count < neededPages)
+				if (_nativeVolume != null)
 				{
-					node.Pages.Add(RentZeroedPage());
+					if (!_nativeVolume.Resize(node.NativeFileId, allocationSize))
+					{
+						_nativeVolume.RemoveFile(node.NativeFileId);
+						node.NativeFileId = 0;
+						throw new IOException("RAM disk capacity exceeded.", ErrorDiskFullHResult);
+					}
+				}
+				else
+				{
+					long neededPages = (long)((allocationSize + PageSize - 1) >> PageShift);
+					ReservePagesAtomic(neededPages);
+					while (node.Pages.Count < neededPages)
+					{
+						node.Pages.Add(RentZeroedPage());
+					}
 				}
 			}
 
@@ -418,6 +444,11 @@ public sealed class InMemoryVolumeStore
 			if (destination.IsEmpty)
 			{
 				return 0;
+			}
+
+			if (_nativeVolume != null)
+			{
+				return _nativeVolume.Read(node.NativeFileId, offset, (ulong)node.FileSize, destination);
 			}
 
 			int toRead = (int)Math.Min((ulong)destination.Length, (ulong)node.FileSize - offset);
@@ -526,27 +557,39 @@ public sealed class InMemoryVolumeStore
 			{
 				throw new IOException("RAM disk capacity exceeded.", ErrorDiskFullHResult);
 			}
-			long requiredPages = (newEnd + PageMask) >> PageShift;
-			if (requiredPages > node.Pages.Count)
+			int written;
+			if (_nativeVolume != null)
 			{
-				long delta = requiredPages - node.Pages.Count;
-				ReservePagesAtomic(delta);
-				while (node.Pages.Count < requiredPages)
+				written = _nativeVolume.Write(node.NativeFileId, (ulong)writeOffset, source);
+				if (written < 0)
 				{
-					node.Pages.Add(RentZeroedPage());
+					throw new IOException("RAM disk capacity exceeded.", ErrorDiskFullHResult);
 				}
 			}
-
-			int written = 0;
-			while (written < length)
+			else
 			{
-				long pos = writeOffset + written;
-				int pageIndex = (int)(pos >> PageShift);
-				int pageOffset = (int)(pos & PageMask);
-				int chunk = Math.Min(length - written, PageSize - pageOffset);
+				long requiredPages = (newEnd + PageMask) >> PageShift;
+				if (requiredPages > node.Pages.Count)
+				{
+					long delta = requiredPages - node.Pages.Count;
+					ReservePagesAtomic(delta);
+					while (node.Pages.Count < requiredPages)
+					{
+						node.Pages.Add(RentZeroedPage());
+					}
+				}
 
-				source.Slice(written, chunk).CopyTo(node.Pages[pageIndex].AsSpan(pageOffset, chunk));
-				written += chunk;
+				written = 0;
+				while (written < length)
+				{
+					long pos = writeOffset + written;
+					int pageIndex = (int)(pos >> PageShift);
+					int pageOffset = (int)(pos & PageMask);
+					int chunk = Math.Min(length - written, PageSize - pageOffset);
+
+					source.Slice(written, chunk).CopyTo(node.Pages[pageIndex].AsSpan(pageOffset, chunk));
+					written += chunk;
+				}
 			}
 
 			if (newEnd > node.FileSize)
@@ -748,8 +791,16 @@ public sealed class InMemoryVolumeStore
 				try
 				{
 					target.Deleted = true;
-					ReleasePagesAtomic(target.Pages.Count);
-					ReturnAndClearNodePagesLocked(target.Pages);
+					if (_nativeVolume != null && target.NativeFileId != 0)
+					{
+						_nativeVolume.RemoveFile(target.NativeFileId);
+						target.NativeFileId = 0;
+					}
+					else
+					{
+						ReleasePagesAtomic(target.Pages.Count);
+						ReturnAndClearNodePagesLocked(target.Pages);
+					}
 					target.FileSize = 0;
 				}
 				finally
@@ -813,8 +864,16 @@ public sealed class InMemoryVolumeStore
 						try
 						{
 							existingTarget.Deleted = true;
-							ReleasePagesAtomic(existingTarget.Pages.Count);
-							ReturnAndClearNodePagesLocked(existingTarget.Pages);
+							if (_nativeVolume != null && existingTarget.NativeFileId != 0)
+							{
+								_nativeVolume.RemoveFile(existingTarget.NativeFileId);
+								existingTarget.NativeFileId = 0;
+							}
+							else
+							{
+								ReleasePagesAtomic(existingTarget.Pages.Count);
+								ReturnAndClearNodePagesLocked(existingTarget.Pages);
+							}
 							existingTarget.FileSize = 0;
 						}
 						finally
@@ -941,6 +1000,7 @@ public sealed class InMemoryVolumeStore
 		{
 			Interlocked.Increment(ref _generation);
 			_root = CreateRootNode();
+			_nativeVolume?.Clear();
 			Volatile.Write(ref _allocatedPages, 0);
 			_fileCount = 0;
 			_dirCount = 0;
@@ -1035,12 +1095,33 @@ public sealed class InMemoryVolumeStore
 				{
 					using FileStream fs = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None);
 					long remaining = child.FileSize;
-					for (int p = 0; p < child.Pages.Count && remaining > 0; p++)
+					if (_nativeVolume != null)
 					{
-						int toWrite = (int)Math.Min(remaining, PageSize);
-						fs.Write(child.Pages[p], 0, toWrite);
-						remaining -= toWrite;
-						bytesSaved += toWrite;
+						byte[] chunkBuf = new byte[PageSize];
+						ulong readOffset = 0;
+						while (remaining > 0)
+						{
+							int want = (int)Math.Min(remaining, PageSize);
+							int got = _nativeVolume.Read(child.NativeFileId, readOffset, (ulong)child.FileSize, chunkBuf.AsSpan(0, want));
+							if (got <= 0)
+							{
+								break;
+							}
+							fs.Write(chunkBuf, 0, got);
+							readOffset += (ulong)got;
+							remaining -= got;
+							bytesSaved += got;
+						}
+					}
+					else
+					{
+						for (int p = 0; p < child.Pages.Count && remaining > 0; p++)
+						{
+							int toWrite = (int)Math.Min(remaining, PageSize);
+							fs.Write(child.Pages[p], 0, toWrite);
+							remaining -= toWrite;
+							bytesSaved += toWrite;
+						}
 					}
 					filesSaved++;
 				}
@@ -1193,6 +1274,14 @@ public sealed class InMemoryVolumeStore
 
 	private void ResizeNodePagesLocked(Node node, long targetBytes)
 	{
+		if (_nativeVolume != null)
+		{
+			if (!_nativeVolume.Resize(node.NativeFileId, (ulong)Math.Max(0, targetBytes)))
+			{
+				throw new IOException("RAM disk capacity exceeded.", ErrorDiskFullHResult);
+			}
+			return;
+		}
 		long targetPages = targetBytes <= 0 ? 0 : (targetBytes + PageMask) >> PageShift;
 		if (targetPages > node.Pages.Count)
 		{
@@ -1215,10 +1304,15 @@ public sealed class InMemoryVolumeStore
 		}
 	}
 
-	private static void TrimEndOfFileBytesLocked(Node node, long newSize)
+	private void TrimEndOfFileBytesLocked(Node node, long newSize)
 	{
 		if (newSize <= 0)
 		{
+			return;
+		}
+		if (_nativeVolume != null)
+		{
+			_nativeVolume.Resize(node.NativeFileId, (ulong)Math.Max(newSize, node.FileSize), (ulong)newSize);
 			return;
 		}
 		int lastPageIndex = (int)((newSize - 1) >> PageShift);

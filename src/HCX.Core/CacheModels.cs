@@ -29,7 +29,8 @@ public enum L1BackendMode
 	AutoPreferRamDisk = 0,
 	RamDiskFile = 1,
 	InProcessRam = 2,
-	Disabled = 3
+	Disabled = 3,
+	NativeRustRam = 4
 }
 
 /// <summary>

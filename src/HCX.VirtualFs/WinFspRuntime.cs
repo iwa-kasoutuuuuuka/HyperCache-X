@@ -78,6 +78,13 @@ public static class WinFspRuntime
 		};
 	}
 
+	public static bool TryProbeNativeVersion(out Version? version)
+	{
+		WinFspStatusInfo status = GetStatus();
+		string? dllPath = status.State == WinFspInstallState.Installed ? status.DllPath : null;
+		return NativeVolumeBridge.TryProbeWinFspVersion(dllPath, out version);
+	}
+
 	/// <summary>
 	/// Launches winget in an elevated command window so the user can review and complete WinFsp installation.
 	/// </summary>

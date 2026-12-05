@@ -24,6 +24,9 @@ Release/
 *.tlog
 *.log
 
+# Rust build artifacts
+src/hcx-native/target/
+
 # HCX runtime metadata
 cache_metadata*.dat
 cache_metadata*.dat.tmp

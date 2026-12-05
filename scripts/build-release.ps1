@@ -9,6 +9,15 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $RepoRoot
 
+$RustManifest = Join-Path $RepoRoot "src\hcx-native\Cargo.toml"
+if ((Test-Path $RustManifest) -and (Get-Command cargo -ErrorAction SilentlyContinue)) {
+	Write-Host "==> Building & testing Rust native core (hcx_native.dll)..." -ForegroundColor Cyan
+	cargo test --manifest-path $RustManifest --release
+	if ($LASTEXITCODE -ne 0) { throw "Rust tests failed with exit code $LASTEXITCODE" }
+	cargo build --manifest-path $RustManifest --release
+	if ($LASTEXITCODE -ne 0) { throw "Rust release build failed with exit code $LASTEXITCODE" }
+}
+
 Write-Host "==> Running Release unit tests..." -ForegroundColor Cyan
 dotnet test HCX.sln -c Release --verbosity minimal
 if ($LASTEXITCODE -ne 0) { throw "Tests failed with exit code $LASTEXITCODE" }

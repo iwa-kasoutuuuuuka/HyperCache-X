@@ -63,11 +63,13 @@ public sealed class HybridCacheEngine : IDisposable
 	private readonly AiAccessScorer _scorer;
 	private readonly CacheFilterRules _filterRules;
 	private readonly IL1CacheTier _ram;
+	private readonly NativeRamCacheTier? _nativeRam;
 	private readonly SsdFileCacheTier _ssd;
 	private readonly MetadataManager _metadata;
 	private readonly ReaderWriterLockSlim[] _fileLockStripes = new ReaderWriterLockSlim[FileLockStripeCount];
 	private readonly ConcurrentDictionary<string, CachedBackingStat> _statCache = new ConcurrentDictionary<string, CachedBackingStat>(StringComparer.OrdinalIgnoreCase);
 	private readonly ConcurrentDictionary<BlockKey, InFlightEvictionEntry> _inFlightEvictions = new ConcurrentDictionary<BlockKey, InFlightEvictionEntry>();
+	private int _inFlightEvictionTotalCount;
 	private readonly ConcurrentDictionary<string, int> _inFlightCountByFile = new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 	private readonly ConcurrentDictionary<BlockKey, RamBlockCopy> _inFlightCleanDemotions = new ConcurrentDictionary<BlockKey, RamBlockCopy>();
 	private readonly ConcurrentDictionary<string, FileStatCounter> _hotFileStats = new ConcurrentDictionary<string, FileStatCounter>(StringComparer.OrdinalIgnoreCase);
@@ -133,6 +135,7 @@ public sealed class HybridCacheEngine : IDisposable
 			_options.RamPromoteScore);
 
 		_ram = CreateL1Tier(_options, _instanceId, _blockSize, msg => OnLog?.Invoke(msg));
+		_nativeRam = _ram as NativeRamCacheTier;
 		_ssd = new SsdFileCacheTier(ssdDir, _instanceId, _options.SsdCacheSizeBytes, _blockSize);
 
 		string metaDir = !string.IsNullOrEmpty(ssdDir)
@@ -207,6 +210,7 @@ public sealed class HybridCacheEngine : IDisposable
 	{
 		string rel = BlockKey.NormalizeRelativePath(relativePath);
 		_statCache.TryRemove(rel, out _);
+		_nativeRam?.InvalidateStatCache(rel);
 	}
 
 	public int ReadBlockRange(string relativePath, long offset, Span<byte> destination, FileStream? openBackingStream = null)
@@ -222,7 +226,8 @@ public sealed class HybridCacheEngine : IDisposable
 		ReaderWriterLockSlim fileLock = GetFileLockByHash(pathHash);
 		List<(BlockKey Key, InFlightEvictionEntry Entry)>? deferredFlushes = null;
 		CacheFilterAction? filterAction = null;
-		Volatile.Write(ref _lastIoTimestamp, Stopwatch.GetTimestamp());
+		long nowTs = Stopwatch.GetTimestamp();
+		Volatile.Write(ref _lastIoTimestamp, nowTs);
 		long localHits = 0;
 		long localMisses = 0;
 
@@ -230,6 +235,22 @@ public sealed class HybridCacheEngine : IDisposable
 		byte[]? rentedBlockBuf = null;
 		try
 		{
+			if (_nativeRam != null &&
+			    _statTtlStopwatchTicks > 0 &&
+			    !_ssd.HasDirtyBlocks &&
+			    Volatile.Read(ref _inFlightEvictionTotalCount) == 0 &&
+			    _nativeRam.TryFastReadRange(rel, offset, destination, nowTs, _statTtlStopwatchTicks, out int fastBytes, out int fastBlocks, out bool fastDirty))
+			{
+				if (fastBlocks > 0)
+				{
+					Interlocked.Add(ref _ramHits, fastBlocks);
+					_scorer.RecordL1HitLightweight(BlockKey.FromNormalized(rel, offset >> _blockShift, pathHash), fastDirty);
+					Interlocked.Add(ref _totalReadBytes, fastBytes);
+					RecordHotFileStat(rel, fastBlocks, 0, fastBytes);
+				}
+				return fastBytes;
+			}
+
 			(bool exists, long backingSize, long backingTicks) = GetBackingInfoFastLazy(rel, ref fullPath, openBackingStream);
 			long effectiveSize = Math.Max(backingSize, Math.Max(_ram.GetTrackedMaxFileSize(rel), Math.Max(_ssd.GetTrackedMaxFileSize(rel), GetInFlightMaxFileSize(rel))));
 			if ((!exists && effectiveSize == 0) || offset >= effectiveSize)
@@ -454,7 +475,8 @@ public sealed class HybridCacheEngine : IDisposable
 		try
 		{
 			Interlocked.Add(ref _totalWriteBytes, source.Length);
-			Volatile.Write(ref _lastIoTimestamp, Stopwatch.GetTimestamp());
+			long nowTs = Stopwatch.GetTimestamp();
+			Volatile.Write(ref _lastIoTimestamp, nowTs);
 			DateTime nowUtc = DateTime.UtcNow;
 
 			bool useWriteBack = _effectiveWritePolicy == WritePolicy.WriteBack && (_ram.IsEnabled || _ssd.IsEnabled);
@@ -526,8 +548,42 @@ public sealed class HybridCacheEngine : IDisposable
 			}
 
 			// Write-Back mode
-			(bool exists, long backingSize, long backingTicks) = GetBackingInfoFast(rel, fullPath, openBackingStream);
 			int totalWritten = 0;
+
+			if (_nativeRam != null &&
+			    _statTtlStopwatchTicks > 0 &&
+			    !_ssd.HasDirtyBlocks &&
+			    Volatile.Read(ref _inFlightEvictionTotalCount) == 0)
+			{
+				int fastWritten = _nativeRam.TryFastWriteRange(
+					rel,
+					offset,
+					source,
+					nowTs,
+					_statTtlStopwatchTicks,
+					_options.RamPromoteScore,
+					out int fastBlocks);
+				if (fastWritten > 0)
+				{
+					if (_ssd.IsEnabled && _ssd.GetCounts().CachedBlocks > 0)
+					{
+						long firstBlk = offset >> _blockShift;
+						long lastBlk = (offset + fastWritten - 1) >> _blockShift;
+						for (long blk = firstBlk; blk <= lastBlk; blk++)
+						{
+							_ssd.Remove(BlockKey.FromNormalized(rel, blk, pathHash));
+						}
+					}
+					_scorer.RecordL1HitLightweight(BlockKey.FromNormalized(rel, offset >> _blockShift, pathHash), isDirty: true);
+					totalWritten = fastWritten;
+					if (totalWritten == source.Length)
+					{
+						return totalWritten;
+					}
+				}
+			}
+
+			(bool exists, long backingSize, long backingTicks) = GetBackingInfoFast(rel, fullPath, openBackingStream);
 
 			while (totalWritten < source.Length)
 			{
@@ -630,12 +686,14 @@ public sealed class HybridCacheEngine : IDisposable
 					{
 						WriteBackingRangeLocked(fullPath, openBackingStream, pos, patch);
 						_statCache.TryRemove(rel, out _);
+						_nativeRam?.InvalidateStatCache(rel);
 					}
 				}
 				else
 				{
 					WriteBackingRangeLocked(fullPath, openBackingStream, pos, patch);
 					_statCache.TryRemove(rel, out _);
+					_nativeRam?.InvalidateStatCache(rel);
 				}
 
 				totalWritten += chunk;
@@ -654,7 +712,7 @@ public sealed class HybridCacheEngine : IDisposable
 		}
 	}
 
-	public bool HasAnyDirtyBlocksFast => !_inFlightEvictions.IsEmpty || _ram.HasDirtyBlocks || _ssd.HasDirtyBlocks;
+	public bool HasAnyDirtyBlocksFast => Volatile.Read(ref _inFlightEvictionTotalCount) > 0 || _ram.HasDirtyBlocks || _ssd.HasDirtyBlocks;
 
 	public long GetCachedDirtyMaxFileSize(string relativePath)
 	{
@@ -761,6 +819,7 @@ public sealed class HybridCacheEngine : IDisposable
 			_ssd.RemoveByFile(rel);
 			_scorer.RemoveByFile(rel);
 			_statCache.TryRemove(rel, out _);
+			_nativeRam?.InvalidateStatCache(rel);
 			if (HasInFlightForFile(rel))
 			{
 				foreach (BlockKey k in _inFlightEvictions.Keys)
@@ -1232,6 +1291,7 @@ public sealed class HybridCacheEngine : IDisposable
 		PersistMetadata(cleanShutdown: true);
 		_ram.Clear();
 		_inFlightEvictions.Clear();
+		Volatile.Write(ref _inFlightEvictionTotalCount, 0);
 		_inFlightCountByFile.Clear();
 		_inFlightCleanDemotions.Clear();
 		_cts?.Dispose();
@@ -1255,6 +1315,7 @@ public sealed class HybridCacheEngine : IDisposable
 		}
 		_statCache.Clear();
 		_inFlightEvictions.Clear();
+		Volatile.Write(ref _inFlightEvictionTotalCount, 0);
 		_inFlightCountByFile.Clear();
 		_inFlightCleanDemotions.Clear();
 	}
@@ -1309,6 +1370,23 @@ public sealed class HybridCacheEngine : IDisposable
 
 		if (options.L1BackendMode == L1BackendMode.InProcessRam)
 		{
+			return new RamCacheTier(options.RamCacheSizeBytes, blockSize);
+		}
+
+		if (options.L1BackendMode == L1BackendMode.NativeRustRam)
+		{
+			try
+			{
+				if (NativeRamCacheTier.IsNativeLibraryAvailable())
+				{
+					return new NativeRamCacheTier(options.RamCacheSizeBytes, blockSize);
+				}
+				log("[L1 フォールバック] hcx_native.dll が見つからないため C# プロセス内 RAM を使用します。");
+			}
+			catch (Exception ex)
+			{
+				log($"[L1 フォールバック] Native Rust RAM 初期化失敗のため C# プロセス内 RAM を使用します: {ex.Message}");
+			}
 			return new RamCacheTier(options.RamCacheSizeBytes, blockSize);
 		}
 
@@ -1778,26 +1856,28 @@ public sealed class HybridCacheEngine : IDisposable
 
 	private bool HasInFlightForFile(string normalizedRelPath)
 	{
-		return !_inFlightEvictions.IsEmpty &&
+		return Volatile.Read(ref _inFlightEvictionTotalCount) > 0 &&
 		       _inFlightCountByFile.TryGetValue(normalizedRelPath, out int count) &&
 		       count > 0;
 	}
 
 	private void SetInFlightEviction(BlockKey key, InFlightEvictionEntry entry)
 	{
-		_inFlightCountByFile.AddOrUpdate(key.RelativePath, 1, static (_, c) => c + 1);
-		bool existed = true;
-		_inFlightEvictions.AddOrUpdate(
-			key,
-			_ =>
-			{
-				existed = false;
-				return entry;
-			},
-			(_, _) => entry);
-		if (existed)
+		while (true)
 		{
-			DecrementInFlightFileCount(key.RelativePath);
+			if (_inFlightEvictions.TryAdd(key, entry))
+			{
+				Interlocked.Increment(ref _inFlightEvictionTotalCount);
+				_inFlightCountByFile.AddOrUpdate(key.RelativePath, 1, static (_, c) => c + 1);
+				return;
+			}
+			if (_inFlightEvictions.TryGetValue(key, out InFlightEvictionEntry? existing))
+			{
+				if (_inFlightEvictions.TryUpdate(key, entry, existing))
+				{
+					return;
+				}
+			}
 		}
 	}
 
@@ -1805,6 +1885,7 @@ public sealed class HybridCacheEngine : IDisposable
 	{
 		if (_inFlightEvictions.TryRemove(key, out removed))
 		{
+			Interlocked.Decrement(ref _inFlightEvictionTotalCount);
 			DecrementInFlightFileCount(key.RelativePath);
 			return true;
 		}
@@ -1815,6 +1896,7 @@ public sealed class HybridCacheEngine : IDisposable
 	{
 		if (_inFlightEvictions.TryRemove(new KeyValuePair<BlockKey, InFlightEvictionEntry>(key, expected)))
 		{
+			Interlocked.Decrement(ref _inFlightEvictionTotalCount);
 			DecrementInFlightFileCount(key.RelativePath);
 			return true;
 		}
@@ -1867,6 +1949,7 @@ public sealed class HybridCacheEngine : IDisposable
 		_scorer.RenamePrefix(oldRel, newRel);
 		_statCache.TryRemove(oldRel, out _);
 		_statCache.TryRemove(newRel, out _);
+		_nativeRam?.ClearStatCache();
 
 		if (!_inFlightEvictions.IsEmpty)
 		{
@@ -1972,13 +2055,15 @@ public sealed class HybridCacheEngine : IDisposable
 			{
 				PruneStatCache(expiredOnly: false);
 			}
+			long cachedAt = Stopwatch.GetTimestamp();
 			_statCache[rel] = new CachedBackingStat
 			{
 				Exists = result.Exists,
 				Size = result.Size,
 				LastWriteUtcTicks = result.LastWriteUtcTicks,
-				CachedAtTimestamp = Stopwatch.GetTimestamp()
+				CachedAtTimestamp = cachedAt
 			};
+			_nativeRam?.UpdateStatCache(rel, result.Exists, result.Size, result.LastWriteUtcTicks, cachedAt);
 		}
 		return result;
 	}

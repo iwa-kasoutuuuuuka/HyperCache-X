@@ -619,7 +619,9 @@ public sealed class HcxMcpServer : IDisposable
 			TargetRootPath = targetPath,
 			SsdCacheDirectory = ssdDir ?? string.Empty,
 			RamDiskCacheDirectory = ramDiskDir,
-			L1BackendMode = !string.IsNullOrWhiteSpace(ramDiskDir) ? L1BackendMode.AutoPreferRamDisk : L1BackendMode.InProcessRam,
+			L1BackendMode = !string.IsNullOrWhiteSpace(ramDiskDir)
+				? L1BackendMode.AutoPreferRamDisk
+				: (NativeRamCacheTier.IsNativeLibraryAvailable() ? L1BackendMode.NativeRustRam : L1BackendMode.InProcessRam),
 			RamCacheSizeBytes = (long)ramMb * 1024L * 1024L,
 			SsdCacheSizeBytes = (long)ssdMb * 1024L * 1024L,
 			WritePolicy = policy,
@@ -848,10 +850,10 @@ public sealed class HcxMcpServer : IDisposable
 			mountPoint = char.ToUpperInvariant(mountPoint[0]) + ":";
 		}
 
-		int? ramMb = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("ram_mb", out JsonElement rm) && rm.TryGetInt32(out int rv)
+		int? ramMb = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("ram_mb", out JsonElement rm) && rm.ValueKind == JsonValueKind.Number && rm.TryGetInt32(out int rv)
 			? Math.Clamp(rv, 0, 65536)
 			: null;
-		int? ssdMb = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("ssd_mb", out JsonElement sm) && sm.TryGetInt32(out int sv)
+		int? ssdMb = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("ssd_mb", out JsonElement sm) && sm.ValueKind == JsonValueKind.Number && sm.TryGetInt32(out int sv)
 			? Math.Clamp(sv, 0, 262144)
 			: null;
 		string? writePolicy = GetOptionalString(args, "write_policy");

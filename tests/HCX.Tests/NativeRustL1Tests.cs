@@ -250,4 +250,62 @@ public sealed class NativeRustL1Tests : IDisposable
 		Assert.Equal(payload.Length, store.ReadFile("\\data.bin", 0, reloaded, out _));
 		Assert.True(reloaded.AsSpan().SequenceEqual(payload));
 	}
+
+	[Fact]
+	public void HybridCacheEngine_NativeRustFastWrite_WithL2Present_PersistsAndRemainsCoherent()
+	{
+		Assert.True(NativeRamCacheTier.IsNativeLibraryAvailable());
+
+		const int blockSize = 65536;
+		string rel = "fast_write_coherence.bin";
+		string fullPath = Path.Combine(_targetDir, rel);
+		byte[] seed = new byte[blockSize * 3];
+		new Random(555).NextBytes(seed);
+		File.WriteAllBytes(fullPath, seed);
+
+		using HybridCacheEngine engine = new HybridCacheEngine(new CacheOptions
+		{
+			TargetRootPath = _targetDir,
+			SsdCacheDirectory = _ssdDir,
+			L1BackendMode = L1BackendMode.NativeRustRam,
+			RamCacheSizeBytes = 16L * blockSize,
+			SsdCacheSizeBytes = 32L * blockSize,
+			WritePolicy = WritePolicy.WriteBack,
+			FlushInterval = TimeSpan.FromMinutes(10),
+			BackingStatCacheTtl = TimeSpan.FromSeconds(5),
+			SequentialThreshold = 1000,
+			SsdPromoteScore = 1.0,
+			RamPromoteScore = 1.0
+		});
+		engine.Start();
+
+		// Warm up all 3 blocks into L1 + StatCache
+		byte[] tmpBuf = new byte[blockSize];
+		for (int b = 0; b < 3; b++)
+		{
+			engine.ReadBlockRange(rel, (long)b * blockSize, tmpBuf);
+			engine.ReadBlockRange(rel, (long)b * blockSize, tmpBuf);
+		}
+
+		// Multi-block write spanning block 0 -> block 1 -> block 2 via Rust FastWriteRange
+		byte[] patch = new byte[blockSize + 8192];
+		new Random(888).NextBytes(patch);
+		long patchOffset = blockSize - 4096;
+		Assert.Equal(patch.Length, engine.WriteBlockRange(rel, patchOffset, patch));
+
+		// Immediate read-back from L1 must match patched bytes
+		byte[] readBack = new byte[patch.Length];
+		Assert.Equal(patch.Length, engine.ReadBlockRange(rel, patchOffset, readBack));
+		Assert.True(readBack.AsSpan().SequenceEqual(patch));
+
+		// SyncAll and verify backing file on disk matches byte-for-byte
+		engine.SyncAll();
+		byte[] diskBytes = new byte[patch.Length];
+		using (FileStream fs = File.OpenRead(fullPath))
+		{
+			fs.Seek(patchOffset, SeekOrigin.Begin);
+			fs.ReadExactly(diskBytes, 0, diskBytes.Length);
+		}
+		Assert.True(diskBytes.AsSpan().SequenceEqual(patch));
+	}
 }

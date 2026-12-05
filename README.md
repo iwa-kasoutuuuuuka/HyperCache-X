@@ -4,6 +4,30 @@
 
 ---
 
+## Rust ネイティブコア (`hcx_native.dll` / ゼロ外部依存)
+
+L1 RAM キャッシュ・Stat キャッシュ・RAM ディスクページ管理のホットパスを、**外部クレート依存ゼロの Rust ネイティブライブラリ（[`src/hcx-native`](src/hcx-native/Cargo.toml) → `hcx_native.dll`）** へオフロードしています（`hcx_native.dll` が無い環境では従来の C# 実装へ自動フォールバック）。
+
+- **`Native Rust RAM (高速)` L1 バックエンド（`L1BackendMode.NativeRustRam`）**:
+  - 16 シャード `RwLock`（Windows ネイティブ `SRWLOCK`）・独自 FxHash・64 KB バッファプール・シャード別アトミックダーティカウンタ（ロック前スキップ）を搭載。
+  - **ネイティブ Stat キャッシュ＋一括 FastPath**: `try_fast_read_range` / `try_fast_write_range` により、マルチブロック跨ぎの L1 読み書きと Stat 検証を 1 回のゼロアロケーション C ABI 呼び出しで完結。
+  - UI（「L1 キャッシュ」プルダウン）から **`Native Rust RAM (高速)`** を選択でき、MCP サーバー（`HCX.Mcp`）でも利用可能時に自動有効化されます。
+- **オフGC 64 KB ページ RAM ディスク（`NativeVolumeStore`）**:
+  - `InMemoryVolumeStore` の 64 KB ページ群を .NET GC ヒープ外の Rust ネイティブメモリへ移行。数 GB 規模の RAM ディスク運用でも GC 走査負荷をほぼゼロ化します。
+- **WinFsp 動的ローダー基盤（`winfsp_bridge`）**:
+  - `kernel32.dll` (`LoadLibraryW` / `GetProcAddress`) 経由で `winfsp-x64.dll` のバージョンをネイティブ検出可能。
+
+### Rust ネイティブコア実測ベンチマーク（Release / 1 スレッド）
+
+| 計測項目 | C# 実装 | Rust ネイティブ (`hcx_native.dll`) | 改善効果 |
+|---|---|---|---|
+| L1 単体 4KB ランダムリード (200k 回) | 6,578,882 IOPS (25.7 GB/s) | **10,400,524 IOPS (40.6 GB/s)** | **+58%** (Alloc 0 B / GC 0) |
+| `HybridCacheEngine` 4KB ランダムリード (200k 回) | 910,114 → 2,276,439 IOPS | **3,471,372 IOPS (13.56 GB/s)** | **元比 3.81 倍** (Alloc 0 B / GC 0) |
+| `HybridCacheEngine` Write-Back 4KB ランダムライト (100k 回) | 308,760 IOPS (1,206 MB/s) | **442,754 IOPS (1,730 MB/s)** | **+43.4%** |
+| 内蔵 RAM ディスク 32MB 書き込み & GC ヒープ増加 | 2,419 MB/s / +32.09 MB | **3,300 MB/s / +0.07 MB** | **書込 +36.4% / GC ヒープ 99.8% 削減** |
+
+---
+
 ## v2.4.0 の主な新機能
 
 - **稼働中 `HCX.App` ↔ `HCX.Mcp` ライブ連携（Named Pipe IPC）**:
@@ -148,20 +172,26 @@ claude mcp add hypercache-x -- "E:\HCX\src\HCX.Mcp\bin\Release\net10.0-windows\H
 
 ## プロジェクト構成 & 検証結果 (v2.4.0)
 
-- [`src/HCX.Core`](src/HCX.Core/HCX.Core.csproj): 3 階層シャード化キャッシュエンジン・フィルタ・IPC (`HybridCacheEngine`, `CacheFilterRules`, `HcxControlPipeServer`, `RamCacheTier`, `RamDiskFileCacheTier`, `SsdFileCacheTier`, `AiAccessScorer`, `MetadataManager`, `AppSettingsManager`)
-- [`src/HCX.VirtualFs`](src/HCX.VirtualFs/HCX.VirtualFs.csproj): WinFsp 仮想 FS・永続化対応内蔵 RAM ディスク (`HcxFileSystem`, `InMemoryVolumeStore`, `MemoryFileSystem`, `RamDiskHost`, `WinFspRuntime`)
+- [`src/hcx-native`](src/hcx-native/Cargo.toml): 外部クレート依存ゼロの Rust ネイティブコア (`ShardedRamCache`, `ShardedStatCache`, `NativeVolumeStore`, `winfsp_bridge`, C ABI FFI → `hcx_native.dll`、Rust 単体テスト **8 件**)
+- [`src/HCX.Core`](src/HCX.Core/HCX.Core.csproj): 3 階層シャード化キャッシュエンジン・フィルタ・IPC (`HybridCacheEngine`, `NativeRamCacheTier`, `CacheFilterRules`, `HcxControlPipeServer`, `RamCacheTier`, `RamDiskFileCacheTier`, `SsdFileCacheTier`, `AiAccessScorer`, `MetadataManager`, `AppSettingsManager`)
+- [`src/HCX.VirtualFs`](src/HCX.VirtualFs/HCX.VirtualFs.csproj): WinFsp 仮想 FS・永続化対応内蔵 RAM ディスク (`HcxFileSystem`, `InMemoryVolumeStore`, `NativeVolumeBridge`, `MemoryFileSystem`, `RamDiskHost`, `WinFspRuntime`)
 - [`src/HCX.App`](src/HCX.App/HCX.App.csproj): ダークモード WPF ダッシュボード（32×8 ヒートマップ、60 秒スパークライン、ホットファイル Top 10、事前ウォームアップ、永続 RAMDisk、バッテリー保護、ライブ MCP IPC）
 - [`src/HCX.Mcp`](src/HCX.Mcp/HCX.Mcp.csproj): 外部依存ゼロの MCP stdio サーバー（17 ツール）
-- [`tests/HCX.Tests`](tests/HCX.Tests/HCX.Tests.csproj): xUnit 自動テストスイート（**83 件** — セキュリティ回帰・ADS/予約名/祖先ジャンクション/DoS 検証・ドライブ直下マウント回帰・Named Pipe IPC・Pre-Warm・永続 RAMDisk・シャード並列・ロックフリー最適化・MCP 17 ツール検証を含む）
+- [`tests/HCX.Tests`](tests/HCX.Tests/HCX.Tests.csproj): xUnit 自動テストスイート（**88 件** — Rust FFI 並列・FastRead/FastWrite・日本語パス・オフGC RAMDisk・セキュリティ回帰・ADS/予約名/祖先ジャンクション/DoS 検証・ドライブ直下マウント回帰・Named Pipe IPC・Pre-Warm・永続 RAMDisk・シャード並列・ロックフリー最適化・MCP 17 ツール検証を含む）
 
 ### ビルド・テスト・配布コマンド
 
 ```powershell
+# Rust ネイティブコア (hcx_native.dll) のテスト＆Release ビルド
+cargo test --manifest-path src\hcx-native\Cargo.toml --release
+cargo build --manifest-path src\hcx-native\Cargo.toml --release
+
+# .NET ソリューションのビルド＆テスト
 dotnet restore HCX.sln
 dotnet build HCX.sln -c Release --no-restore
 dotnet test HCX.sln -c Release --no-build
 
-# 配布 ZIP 2種 (HCX.App.exe + HCX.Mcp.exe 同梱) + SHA256SUMS.txt の生成
+# 配布 ZIP 2種 (Rust コア＋HCX.App.exe＋HCX.Mcp.exe 同梱) + SHA256SUMS.txt の生成
 powershell -ExecutionPolicy Bypass -File .\scripts\build-release.ps1
 
 # WinFsp 導入環境での実仮想ドライブ + RAM ディスク E2E 検証
